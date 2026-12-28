@@ -1,0 +1,52 @@
+// installer.rc -- the installer's icon, manifest, fonts and version information
+#include <winver.h>
+#include "version.h"
+#pragma code_page(65001)
+
+1 ICON "..\\setup.ico"
+1 24 "installer.manifest"
+
+// the fonts, as they are (SIL Open Font License, assets\fonts\README.md); fonts.cpp reads them
+100 RCDATA "..\\..\\assets\\fonts\\ComicNeue\\ComicNeue-Regular.ttf"
+101 RCDATA "..\\..\\assets\\fonts\\ComicNeue\\ComicNeue-Bold.ttf"
+102 RCDATA "..\\..\\assets\\fonts\\Anton\\Anton-Regular.ttf"
+103 RCDATA "..\\..\\assets\\fonts\\NotoSansArabic\\NotoSansArabic-Regular.ttf"
+104 RCDATA "..\\..\\assets\\fonts\\NotoSansArabic\\NotoSansArabic-Bold.ttf"
+// the F2 menu's settings (tools\check_settings_parity.py makes it); settings.cpp reads it
+105 RCDATA "..\\setup_exe\\settings_table.json"
+// the Arabic texts, plain text files (tools\menu_lang.py makes them); lang.cpp reads them
+106 RCDATA "..\\..\\assets\\lang\\ar\\menu.txt"
+107 RCDATA "..\\..\\assets\\lang\\ar\\launcher.txt"
+// the Chinese ones (their letters are Windows's own font, read when the window is in Chinese)
+108 RCDATA "..\\..\\assets\\lang\\zh\\menu.txt"
+109 RCDATA "..\\..\\assets\\lang\\zh\\launcher.txt"
+
+1 VERSIONINFO
+FILEVERSION PORT_VERSION_NUMBERS
+PRODUCTVERSION PORT_VERSION_NUMBERS
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Sami Enazi"
+            VALUE "FileDescription", "inFAMOUS 2 PC port: installer and launcher"
+            VALUE "FileVersion", PORT_VERSION_FILE
+            VALUE "InternalName", "inFAMOUS 2"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Sami Enazi. MIT license."
+            VALUE "LegalTrademarks", "inFAMOUS is a trademark of Sony Interactive Entertainment LLC. Not affiliated with Sony or Sucker Punch."
+            VALUE "OriginalFilename", "inFAMOUS 2.exe"
+            VALUE "ProductName", "inFAMOUS 2 Native PC Port (unofficial fan project)"
+            VALUE "ProductVersion", PORT_VERSION_PRODUCT
+            VALUE "Comments", "Open source: github.com/SamiEnazi/infamous2-port, tools/installer. Starts the port's own scripts in tools."
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

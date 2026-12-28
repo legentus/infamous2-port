@@ -21,6 +21,9 @@ BCUS98125/BCES01229 1.04, NPUA80638/NPEA00318 1.03). Gitignored: never commit or
   Powers" (stores 7 into every power word from the getter; his note on the Pincer Bolt mission) and "Can Use
   All Powers" (the karma checks; three of its four AoBs match our 0x0012D220, 0x001302AC, 0x0016D1CC) were the
   leads for Unlock all powers (section "Powers"); the cheat itself is written from the game's code.
+- **bungholio** -- the RPCS3 patch "All 6 Karmic Boosts Are Active At The Same Time" for BCUS98125 01.00
+  (`[ be32, 0x00125000, 0x38600001 ]`, sent in GitHub #85): re-made as the hook "All karmic boosts" (section
+  "Karmic boosts").
 - No NetCheat/CCAPI/Cheat Engine tables for inFAMOUS 2 were found (searched 2026-11-09).
 - **L_** -- RPCS3 patches for PPU-41a7d047 (= this EBOOT): "Black Lightning", "Static Thrusters - Flight
   (Requires Improved Static Thrusters)", "Static Thrusters - Fast" (and "Expand pack buffer", not used: the
@@ -309,7 +312,7 @@ How the game turns its camera:
 The hooks (cheats.cpp, hooks.txt):
 | Address | Hook |
 |---|---|
-| 0x0007E0A4 | take the mouse motion (cellPad_host_mouse_direct_take; nothing in stick mode, controller-only input or a menu) into an owed turn (yaw -dx, pitch +dy, x 0.0008 x sens); run the step; if its manual branch ran (0x0008D7C8 seen from 0x7E714, D+0x1A8 == 1) put as much of the owed turn into the target D+0x1C0/0x1C4 as keeps it within 0.19 rad of the view D+0x180/0x184 (pitch held in the limits at 0x007442B0); keep the manual branch (epsilon stick) while some is owed and 45 frames after, so the view catches up; drop it when there is no player control (no manual branch) |
+| 0x0007E0A4 | take the mouse motion (cellPad_host_mouse_direct_take; nothing in stick mode, controller-only input or a menu) into an owed turn (yaw -dx, pitch +dy, x 0.0008 x sens); run the step; if its manual branch ran (0x0008D7C8 seen from 0x7E714, D+0x1A8 == 1) put as much of the owed turn into the target D+0x1C0/0x1C4 as keeps it within 0.19 rad of the view D+0x180/0x184 (pitch held in the limits at 0x007442B0); keep the manual branch (epsilon stick) while some is owed and 0.75 s after, so the view catches up; drop it when there is no player control (no manual branch) |
 | 0x00098A00 | take the motion; if it moved and the aim's manual case ran in its previous frame: A+0x254 -= dx * k, A+0x258 -= dy * k (k = 0.0008 * 0.2553/0.4831 * aim sens: the crosshair crosses the screen as fast as the free view at the same setting; held in A+0x150..0x154), before the step (the aim is made inside it: same frame) |
 | 0x0008D7C8 | marks "this camera's manual path ran" (ctx->lr = 0x7E718 free, 0x993EC aim) |
 | 0x0019609C | free camera, while the mouse turn is being given and the stick is centred: a 1e-6 long stick pointing where the mouse last moved instead of 0 (call site 0x7E538 only), so the game takes its manual branch as for a stick (state 4, last-input time, D+0x1A8, and its axis snap marks D+0x1E4 yaw / D+0x1E5 pitch as player-turned) -- a turn rate of ~4e-6 rad/s |
@@ -402,6 +405,27 @@ in stick mode. Runs native\recordings\m27-* (game-derived scratch in work\mouse2
   "look left" from ~w17, "look right" ~w28; Cole's face close-up w5-8.5. Gotcha: the cheats timeline
   (PS3_CHEATS_AT) runs from Cole's per-frame hook, which does not run while these prompts are up -- switches
   timed there never fire (m27-probe2).
+
+### GitHub #98 (2026-12-09, inf2-cheats; static, NOT run): a stun attack turns the camera very slowly for 1-2 s
+- The free camera driver func_00082964 has two inputs: its own step 0x0007E0A4 (hook_free_cam) or, while the
+  player's camera request (+0xA0) names one, the MOVE CAMERA M = Cole's object +0x7C0 (ctor 0x000947FC, vtable
+  0x00938F20: 0x00098298 / 0x000981A0 / frame 0x00097A08; called from 0x00082B08 INSTEAD of the step). M gets its
+  target from player_set_state (0x00179CD4) or 0x0016CDCC via 0x000980CC: the moves on an enemy (finisher, stun,
+  takedown). PGO counts: 0x00097A08 hot 0 (no trained scene uses it).
+- M per frame: reads the right stick (0x00097BE4; the read at 0x00097B70 is never used), rates from 0x0008D7C8
+  (0x00097C7C, same argument layout as the free step: rate yaw/pitch out, f6 = -scale, NO invert-Y check), then a
+  critically damped spring (func_004F4128 -> 0x006EEE50; params omega 5, zeta 1 at 0x007445F0) on x = M+0x30
+  (yaw, pitch, ...; = the view D+0x180 at M's start, 0x00098028), v = M+0x40, goal x = M+0x50 (its yaw set to
+  x's yaw each frame, 0x00097BA0), goal v = M+0x60 (the rates). M+0x30 goes to the driver's view vector (r6,
+  sp+0x140), M+0x70 to the fov. M+0x104 != 0: no turning; M+0xB0 == 0: the wind-down (no stick read).
+- Before: hook_free_cam did not run -> the claim lapsed -> the tee's stick share turned M as a stick (stick cap +
+  the spring's ramp) = "very slow". Now: hook_cam_stick at lr 0x00097BE8 takes the mouse and hides its axes;
+  hook_cam_rate at lr 0x00097C80 (r31 = r28 = M) puts the whole turn into M+0x30 and M+0x50 together
+  (ps3_mouse_turn_spring), pitch in 0x007445E0 (-1.4137, 1.4137), view speed limit lifted for the driver frame.
+  PS3_MOUSE_MOVE_CAM=0 = before. "[mouse] move camera ..." once in stderr when it first turns; PS3_MOUSE_LOG=1
+  adds "[mouse] log ... move" lines.
+- The only right-stick readers among the cameras (bctrl of vtable +0x38 with r4 = 1, whole EBOOT): 0x0007E53C,
+  0x00097B74, 0x00097BE8 (+ the aim camera's both-sticks read 0x00098CB0) and 0x003E7044 (not a camera).
 
 ## Saved spots: Save this spot / Go to saved spot (2026-11-11 night, inf2-cheats; static only, NOT run)
 
@@ -816,3 +840,184 @@ cutscene shots; PS3_FOV_PROBE=1 + PS3RECOMP_FX_LOG=1; timeline work\dofov\fovsum
   (frame + splats); the HUD and the pause menu unchanged; 16:9 runs none of it (dofov4-r6 = the controller route on
   the final build: the same fps and pictures as dofov-r1). Shots: work\dofov\shots\wide_hurt.png,
   wide_hud_pause.png, wide_169_unchanged.png.
+
+## Detail distance (2026-11-18, inf2-cheats; GitHub #42 "push the LOD out much further")
+### Where the game's level-of-detail distances live (static, EBOOT v1.04, checked in the code)
+- The camera's update 0x00480750 (hook slot since [fov]) ends every frame in 0x0047D8EC(r3 camera C): the
+  level-of-detail factor C+0x2B0 = 1.0, x the field of view rule (only with byte [0x009DA7C0] set and word
+  [0x00A7F244] == 0: fov > 1.1 rad: 0.9 / fov; fov < 0.5: 0.9 / fov - 0.72), x every LOD_ADJUST node's +0x14 (list
+  [0x00B32F00]), x 0x000EFFB4([0x00A42C10]), x the quality table 0x009D7224 row [0x00A6E1F0 + 0x6D0] (row 0 = 1.0).
+- Readers: the scene walker's kick 0x002ED354 (job 210 header +0x54) and the crossfade job's 0x002ECF74 (209 header
+  +0x30): band[i] = {400, 750, 1500, 3500, 6000, 15000, FLT_MAX} (0x009DB384) x C+0x2B0, C = [view + 0x2F0]. All
+  five views of a frame (main, shadows) use the same camera's factor (run lod-smoke2: every view's bands moved
+  together). Also 0x0013810C (lights), 0x003417E4, the getter 0x0047D36C (4 callers): distances x the same factor.
+- No far cut-off in the main view: the far skyline is the far children of the same tree and the streamer's data.
+
+### What the port adds
+- PS3RECOMP_DETAIL_DISTANCE = low | normal | high | ultra (x0.7 / 1.0 / 1.5 / 2.5; a number = the multiplier, tests),
+  F2 > Graphics > "Detail distance", live, saved in settings.ini. After the body of the camera's update:
+  C+0x2B0 *= k. Normal with the field of view at 100% or less: the hook is not set (the game's own code only).
+- The field of view fix (PS3_LOD_FOV_FIX=0: off): with PS3_FOV > 100 a gameplay camera's factor is put back to the
+  rule's value at the game's own fov (130%: the game's 0.7692 becomes 1.0000, run lod-smoke2). Cutscene cameras:
+  the game's rule.
+- The governor (PS3_LOD_GOVERNOR=0: off; 0.05..0.95 = the ring mark, tests). The buffers behind the walk are the
+  PS3's, per frame, shared by all views: the RSX command ring (two halves of 5 MB, bases [0x00A6E210] /
+  [0x00A6E214], cursor [0x00A6E224]; past the end job 204 stacks every block on the last one = draws lost or
+  garbled), the walkers' item lists (409,600 B = 51,200 items; a list that does not fit is not written = objects
+  missing) and their batch headers (100 x 512 B; 204 reads at most 100). Above 1.0 the part over 1.0 shrinks when
+  the ring is over 75% full or the walkers have under 64 KB of list room or 10 headers, and grows back slowly
+  (engine: g_wws_cull_room, libs/spurs/wws_njob.h). The log says "[lod] Detail distance held back ..." / "back at".
+- The log: "[lod] Detail distance at start: ..." (first camera frame) and "... set: ..." at every change, always.
+  PS3_LOD_LOG=1: a [lod] line a second from the camera (setting, fix, governor, factor before and after, ring bytes
+  a frame, walker room) and one per view from the scene walker (items passed, boxes tested / culled, LOD switches
+  near / far, declines, dropped batches / lists, buffer use). PS3_FOV_AT takes "t:lod=ultra" and any setting by its
+  variable ("t:PS3_NATIVE_CULL=2", live for tests).
+
+### What the runs showed (native\recordings\lod-smoke1, lod-smoke2: a New Marais street at night, standing still)
+- Main view, a second: LOD switches decided "far" 23,836 at Normal, 4,266 at Ultra, 42,209 at Low (of ~100,000).
+- Buffers at that spot: ring 1.94 MB a frame at Normal, 2.0 MB at Ultra, 1.68 MB at Low (of 5.24 MB); list room
+  ~317 KB / ~312 KB / ~351 KB of 409.6 KB; headers ~28 of 100 used. No batch over 2 of 32, no decline of 210.
+  A closed street: little changes there. Open views (docks, roofs) are NOT measured: the governor is for them.
+- Verify mode at Ultra (PS3_NATIVE_CULL=2, 32 s): 210 0 of 233,650 jobs differ, 208 0 of 210,285, 209 0 of 36,918.
+- At a multiplier above 1 the game's own band 6 (FLT_MAX x factor) is +infinity: the native 209 declines those
+  jobs (reason FLOAT, ~250 of 1,400 a second at Ultra; the lifted job runs them, same result, ~15 us more each).
+  The same happens in the game whenever its own factor is above 1 (fov < 0.5, LOD_ADJUST).
+- The governor, forced with the ring mark at 30%: held Ultra back to x1.00 within 5 s, back at x2.50 7 s after
+  the mark returned to 75%.
+- Pictures (work\lod is not kept in git): lod-smoke2\shot_68s.png = Ultra, shot_118s.png = Low, the same framing.
+  No clean Normal picture (the timeline ran 17 s earlier than planned: the camera starts 5.6 s after the start).
+
+## Karmic boosts: All karmic boosts (2026-12-01, inf2-cheats; GitHub #85)
+
+Source: bungholio's RPCS3 patch for BCUS98125 01.00, `0x00125000 = 0x38600001` (li r3,1). No US 1.00 ELF here, but
+our EU disc ELF (eboot\EBOOT_disc.elf) has the same code at the same place: 0x00125000 = `extsw r3,r0`, the shared
+return of the function 0x00124F54; so the patch makes that function answer 1 on every path. In 1.04 the same
+function (byte for byte apart from the TOC offset and the calls) is **0x0012D5A8**, the return at 0x0012D654.
+
+- 0x0012D5A8(r3 G, r4 boost 0..5) -> 0/1: 0 when the game state [[0x009A337C]+0x58] (0x0009DB38) is 5 or 8 (not
+  looked up which states), else by Cole's karma rank 0x0012D4F0 (G+0x20 -> 0 Infamous .. 3 Neutral .. 6 Hero,
+  0x0012D0F4): boost 0 rank <= 2 (Thug), 2 rank <= 1 (Outlaw), 1 rank <= 0 (Infamous), 4 rank > 3 (Guardian),
+  3 rank > 4 (Champion), 5 rank > 5 (Hero); other r4 -> 0. A jump table, six cases = three evil and three hero tiers.
+- Callers (1.04): 0x0010A6C8 (boost 0), 0x004707E8 (1; after the energy update at Cole+0x1F68, then 0x00153710),
+  0x0015C844 (3), 0x0020A618 (4), the scripts' native 0x0004FA9C (r4 from the script: any). Nothing else reads the
+  rank this way; the karma ring and the karma pages read the karma value (0x0012D4F0 / 0x0012D4F8), not this.
+- The cheat: hook 0x0012D5A8, set only while on: after the game's answer, boosts 0..5 answer 1, except in the game
+  states 5 / 8 (the patch answers 1 there too; keeping the game's 0 there is the safer choice). Read-only.
+- Test knob: t:kbdump=1 (asked / forced per boost since the last dump, karma, the state); PS3_CHEATS_PROBE=1 sets
+  the hook with the cheat off too (counts only).
+
+## Unlock all powers survives saves (2026-12-01, inf2-cheats; GitHub #102)
+
+Report: the powers lock again after the game saves; left on, the next save resets the equipped powers and marks the
+powers "new" again. Cause (code): the story's recompute 0x00393E00 (story steps; and 0x00394818 from Cole's first
+update 0x00378994, i.e. every load) calls SetPowerState(G, p, (getter(p) & ~mask[p]) | storybits[p]) for all 96
+powers (0x00394488). For a power the story has not given yet that takes the 1 bit away: locked (with the cheat
+off, e.g. after a reload: it is never remembered). With the cheat on, its rescan gave it back a second later
+through SetPowerState: the 0x20 "new" mark (set when the 1 bit comes on), and the slot check 0x00130228 had
+swapped the equipped powers out when they went and filled the slots again when they came back. Saves happen at
+story steps, hence "after a save".
+
+Fix: every word the cheat makes owned carries a mark bit 0x00008000 (unused by the game: its code tests 1, 2, 4,
+8, 0x10, 0x20; the save keeps the words as they are). A hook on SetPowerState 0x001307C4 (always set; it only acts
+on marked words, or all while the cheat is on) keeps bits 1|2|4 and the mark in whatever a caller asks; a request
+that then changes nothing is not run at all (no "new" mark, no slot check, no event 78); the 0x20 mark and the
+missions' 8 / 0x10 bits follow the caller (the Powers menu still clears "new"; while on, 0x10 is cleared as the
+rescan does). Words the game had already made owned get the mark written directly (no game call). Off still
+takes nothing away, and now the powers stay through later story steps and loads.
+- Test knob: t:pwstrip=1 asks SetPowerState to take the 1 bit from every marked word (the story's call) and logs
+  owned before/after, new "new" marks and changed slots.
+- Not covered: saves made with the old cheat (no mark) lose the powers at the next load as before; switching the
+  cheat on once more marks them.
+
+### #102 follow-up: the Pincer Bolt mission (2026-12-04, inf2-cheats; static, NOT run)
+
+Report: another "unlock all powers" mod softlocked a player at the Pincer Bolt unlock mission (and the lead above
+from bungholio's list: that mission "did not count kills while that power was already bought").
+- Which power (strong, from data + saves): the text key e_powerk_burstbolt = "Pincer Bolt" (lang_english.xpps in
+  patch4.psarc_s / install1; the text is NOT in infamous2.psarc_s). Its mission is "Evolution"
+  (msn_trainer_powers_macro; tasks u_brief_trainer_powers_macro_burst_bolt_task_1..3: "Defeat 6 enemies to unlock",
+  "Purchase and equip ... using the Powers Menu", "Fire a ... shot"; the stunt text u_stunt_unlock_burst_bolt "Get six
+  Takedown stunts"); the story graph i2_task_graph has the nodes lock_burst_bolt / unlock_burst_bolt /
+  trainer_fire_burst_bolt in it. The saves work\saves\m06-evolution (the mission's start) -> m07-bertrand: only
+  powers 0x01 and 0x3F went to 7 (many others to 0x21 = unlocked, the store opening). 0x3F is a native-coded
+  ability (no hero-powers definition, checked by 0x0012D2FC from code), so the bought bolt is **power 1**.
+- What the mission waits for (code + texts; the mission script itself is compiled and was not read): the stunt
+  native 0x00058D64 (native wrapper 0x004FD288; r4 xp, r5, r6 count, r7 target, r8 power) shows the count (text 1323)
+  only while bit 2 is off (0x0012D438 r5=1) and bit 1 is on, always sends event 92, and at the count sets bit 2
+  through 0x00130B54 -> SetPowerState. With bit 2 already set (the cheat) that is no change: no event 78, no count
+  on screen. The next task needs a purchase (bit 4 coming on). Either step hangs when the cheat gave the bits first.
+- Not generic: every other u_stunt_unlock_* power only needs its stunts to be buyable; no other mission has a
+  "unlock this power" task in its texts. So only power 1 is special-cased.
+- Fix (cheats.cpp kPwPincer, power_tick, hook_set_power): the cheat does not give power 1 until the game made it
+  owned itself ((word & 7) == 7 unmarked = bought in Evolution); then it is marked and kept like the rest. The
+  hook passes power 1 through as asked while unmarked (also with the cheat on). A marked power 1 that a caller
+  asks without the 1 bit (the story's recompute at a load / story step before unlock_burst_bolt) is released: mark
+  and bits 2 and 4 dropped, logged "[cheats] powers: Pincer Bolt released for its mission". The F2 page says so.
+- Guesses: the story's recompute asks power 1 without the 1 bit before Evolution (its story nodes suggest so; the
+  #102 report showed it for the cheat's other powers). If it does not, a save the cheat marked before Evolution
+  keeps it, and only a save from before the cheat was ever on is sure to work.
+- To check in a game: m06-evolution copy (or any save before Evolution) with the cheat on: Pincer Bolt not owned,
+  the Takedown count shows ("completed n/6"), the mission moves to the purchase, buying works, then it stays owned.
+
+## Crowd density (2026-12-04, inf2-perf cpubb2; a player's i5-9400 report: CPU-bound in "4. Lost and Found")
+### Where the street's characters come from (static, EBOOT v1.04; runs crowd0, crowd5, crowd-pg*)
+- Walkers: the pedestrian manager (PED_SPAWNER, a 7296-byte object, ctor 0x002E1318). Its budget update 0x002E46E8
+  allows new spawn requests up to its data's count for the street's density level (cfg = [mgr+0x14], seven counts at
+  cfg+0x54, picked by 0x002E0ABC; Lost and Found: 0 5 0 25 50 75 / 100, level 6) minus the live walkers.
+  0x002E3D98 serves the requests: list mgr+0x180 (count +0x184) of 48-byte entries, +0x20 = the walker spawned
+  (0 = a request of this frame), +0x10 != 0 = skip; a request it does not serve is dropped. In free roam it has no
+  cap of its own (mgr+0x1A44 binds only while a mission without walkers runs, 0x002B204C).
+- The game's numbers sit far above what the spawn points supply (Lost and Found: 34-38 walkers live, the data
+  allows 100), so scaling them changes nothing (run crowd-pl25: the same street).
+- Street events: the population director's update 0x000A8FB4 (vtable; 3-4 groups of 2-4 characters at m04/m08:
+  wounded people to heal and other karma moments) up to MAX_CHARACTERS (+0xE0, 20) or MAX_CHARACTERS_IN_DARKNESS
+  (+0xE4, 40), minus its live groups' characters (528-byte array +0xB0, count +0xB4).
+- A mission's PED_MAX is the mission class's accessor (no field); the director's caps are the int fields above.
+
+### What the port adds
+- F2 > Graphics > "Crowd density": 100% (default) / 75 / 50 / 25, PS3_CROWD_DENSITY in settings.ini, live.
+  Hook on 0x002E3D98 (set only below 100%): live walkers + this frame's requests = the street's count (its highest
+  over the last 20 s, so it stays measurable while walkers are held back); only enough requests to reach the share
+  of it are served, the rest marked skip. Fewer new spawns only: walkers already out walk off and despawn as in the
+  game. Characters a mission or the story places itself never go through it.
+- PS3_CROWD_EVENTS=<percent> (tests only, not in the menu): the director's two caps scaled for its own call and put
+  back after it unless the call changed them. 0 = no street events: +16% fps at m04 on 4C/8T, but fewer karma
+  moments = a gameplay change.
+- PS3_CROWD_LOG=1: a [crowd] line every 2 s from each hook (live, requests, street, target, held back; the director's
+  caps and groups). The log always says "[crowd] Crowd density at start: N%" at the first frame.
+
+### Measured (45 s standing in the save; ABBA via work\cb2_ab.ps1; "busy" = other programs used > 0.5 cores)
+- Per character (street events at 0%, 4C/8T, m04): ~10 characters fewer = +16% fps, +15% 1% low (~0.13 ms each).
+- 4C/8T (PS3_HOST_AFFINITY=FF, PS3_CPU_LEVEL=2), m04 Lost and Found, fps / 1% low, 100% -> setting:
+  75%: 109.2 / 104.7 -> 112.7 / 106.4 (+3%, +2%; busy); 50%: 110.3 / 104.7 -> 125.6 / 118.6 (+13.9%, +13.3%;
+  clean, CI +12..+16%); 25%: 107.5 / 102.9 -> 130.8 / 124.7 (+22%, +21%; busy).
+- 4C/8T m08 Bomb Scare, 50%: 107.3 / 101.3 -> 121.7 / 114.8 (+13%, +13%; busy).
+- 6 E-cores (PS3_HOST_AFFINITY=3F000, ~ an i5-9400), m04, 50%: 85.0 / 80.1 -> 94.8 / 87.6 (+11.5%, +9%; busy).
+- 13600K uncut, m04, 50%: 189 / 177 -> 208 / 194 (+10%; busy). Single runs with the camera turning: m04 100% 122.7,
+  50% 139.9, 25% 149.7 fps; m08 100% 122.1, 25% 150.4.
+- Walkers live (PS3_CROWD_LOG): m04 34-38 at 100%, 21 at 50%, 9-11 at 25%; m08 35 at 100%, 9 at 25%.
+- Pictures (work\checkpoints\cb-m04-look.steps: 20 s, then the camera turns): at 25% the square has one or two
+  people in view where 100% has four to six; street events (wounded, the homeless) unchanged.
+
+- Port suite (wt-proj\pcr work\suite, build work\abmods\crowd): 100% PASS with 15 warnings (route variation,
+  CPU watch busy). 25%: every shot black and frames 2x slower from 23:12 on, but the 100% control right after
+  failed the same way (suite-cpubb2-crowd100b): the machine, not the setting; to run again on a quiet machine.
+
+### Risks
+- A mission scene crowd made by a ped factory the mission adds (ADD_PED_FACTORY) goes through the same manager and
+  is thinned too. Story and mission characters placed by the script are not.
+- Fewer walkers = fewer people to heal or Bio Leech, and fewer bystanders for karma; no mission seen to count them.
+
+## Cole and the sticks at any frame rate (2026-12-22, bug/fr-cole; static + host test, NOT run)
+
+The game moves Cole, his cameras and its timers by the frame's length nearly everywhere. What counted frames:
+
+- 0x198808, the stick filter: the memory that holds the old direction while a released stick springs back fades 0.2 a FRAME
+  (83 ms at 60 fps, 17 at 300). `hook_stick_filter` fades it by time in frames shorter than 1/60 s
+  (engine/include/ps3emu/ps3_stick_hold.h, libs/input/tests/test_stick_hold.c). `PS3_STICK_HOLD_TIME=0`: the game's.
+- 0x3B1514, the Ionic Vortex: it drops what it carries when (v - last v) / frame length is more than 10000 off its pull: a
+  bump of 333 units/s at 30 fps, 33 at 300. `hook_vortex_bump` raises the limit (0x9AD114) for the call so that the bump
+  is 333 at any rate. `PS3_VORTEX_BUMP=0`: the game's.
+- Ours: the mouse camera's hold after motion was 45 frames; it is 0.75 s now (no switch).
+- Left as it is: on wires, rails and ledges (0x23C25C, 0x23EE38) Cole's turn mixes in a part of the wanted turn rate per
+  frame, only with the stick between 50% and 75% out; the camera shake (0x1947A0) is by time.

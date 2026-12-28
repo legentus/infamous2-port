@@ -179,6 +179,19 @@ int32_t ppu_thread_priority_of(uint64_t thread_id)
 /* ---------------------------------------------------------------------------
  * Host thread entry point
  * -----------------------------------------------------------------------*/
+/* A detached thread ends (table locked): its two Windows handles are closed with its slot. The game starts one such
+ * thread for every save, and each left both behind. */
+static void detached_close_locked(ppu_thread_info* t)
+{
+#ifdef _WIN32
+    if (t->host_thread) CloseHandle(t->host_thread);   /* the handle only: the thread runs to its end */
+    if (t->finish_event) CloseHandle(t->finish_event);
+    t->host_thread = NULL; t->finish_event = NULL;
+#else
+    (void)t;
+#endif
+}
+
 #ifdef _WIN32
 static DWORD WINAPI ppu_host_thread_proc(LPVOID param)
 #else
@@ -221,6 +234,7 @@ static void* ppu_host_thread_proc(void* param)
             (unsigned long long)info->ctx.thread_id,
             (unsigned long long)info->entry_addr, (unsigned long)GetCurrentThreadId());
     ps3_hc_thread_begin(PS3_HC_PPU, (unsigned)info->ctx.thread_id, info->name, NULL);
+    { char nm[40]; snprintf(nm, sizeof nm, "ppu:%.32s", info->name); ps3_host_name_self(nm); }   /* (mainperf) */
 
     /* Invoke the recompiled entry point */
     if (g_ppu_thread_entry_trampoline) {
@@ -279,12 +293,19 @@ static void* ppu_host_thread_proc(void* param)
     info->exit_status = (int64_t)info->ctx.gpr[3];
 
     if (info->state == PPU_THREAD_STATE_DETACHED) {
-        /* Detached threads self-clean */
+        /* Detached threads self-clean: nobody joins one, so there is nobody to signal, and the slot may have its next
+         * owner the moment the table is unlocked (touch nothing of it after) */
+        detached_close_locked(info);
         info->state = PPU_THREAD_STATE_FREE;
         stack_pool_put_locked(info);   /* its guest code has ended */
-    } else {
-        info->state = PPU_THREAD_STATE_FINISHED;
+        table_unlock();
+#ifdef _WIN32
+        return 0;
+#else
+        return NULL;
+#endif
     }
+    info->state = PPU_THREAD_STATE_FINISHED;
     table_unlock();
 
     /* Signal anyone waiting for join */
@@ -395,13 +416,39 @@ unsigned long long ppu_thread_cpu_us(unsigned tid)
     (void)tid; return 0;
 #endif
 }
+/* (mes) The breadcrumb as the dispatchers leave it: the HOST return address of the lv2/HLE call, resolved to
+ * the guest function only when someone reads it (ppu_prof_stamp_ra). The dispatchers used to resolve it on
+ * every call: a binary search over the whole function registry (~17 cache-missing steps) on each syscall and
+ * HLE call, 0.17% of the main thread's samples at m08 for a value read only by the sampling profiler and the
+ * hang dumps. Same value for every reader. PS3_PROF_STAMP_LAZY=0: resolve on every call (the old way). */
+uint32_t ppu_prof_resolve_host(void* ra);
+static void* s_prof_ra[PPU_THREAD_MAX];
+static void* s_prof_main_ra;
+static int s_prof_lazy = -1;
+int ppu_prof_stamp_lazy(void)
+{
+    int v = __atomic_load_n(&s_prof_lazy, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e = getenv("PS3_PROF_STAMP_LAZY");
+        v = !(e && e[0] == '0');
+        __atomic_store_n(&s_prof_lazy, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+static unsigned prof_pc_of(int idx)   /* slot idx's breadcrumb (0 = none) */
+{
+    void* ra = __atomic_load_n(&s_prof_ra[idx], __ATOMIC_RELAXED);
+    if (ra) return ppu_prof_resolve_host(ra);
+    return __atomic_load_n(&g_ppu_threads[idx].prof_pc, __ATOMIC_RELAXED);
+}
+
 /* Last syscall/HLE callsite of guest thread `tid` (see prof_pc). */
 unsigned ppu_thread_prof_pc(unsigned tid)
 {
     if (tid < 2 || tid > PPU_THREAD_MAX) return 0;
     ppu_thread_info* t = &g_ppu_threads[tid - 1];
     if (t->state == PPU_THREAD_STATE_FREE) return 0;
-    return t->prof_pc;
+    return prof_pc_of((int)tid - 1);
 }
 
 /* Profiler accessor: snapshot slot idx (0-based). Returns 1 if the slot holds
@@ -416,12 +463,14 @@ int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
     if (idx == 0 && t->state == PPU_THREAD_STATE_FREE) {
         /* slot 0 stays FREE (the main thread never registers) -- serve its
          * dispatcher breadcrumb here so the profiler sees tid 1. */
-        *tid = 1; *cia = s_prof_main_pc; *name = "main";
-        return s_prof_main_pc != 0;
+        void* ra = __atomic_load_n(&s_prof_main_ra, __ATOMIC_RELAXED);
+        const unsigned pc = ra ? ppu_prof_resolve_host(ra) : s_prof_main_pc;
+        *tid = 1; *cia = pc; *name = "main";
+        return pc != 0;
     }
     if (t->state == PPU_THREAD_STATE_FREE) return 0;
     *tid  = (unsigned)(idx + 1);
-    { unsigned pp = __atomic_load_n(&t->prof_pc, __ATOMIC_RELAXED);
+    { unsigned pp = prof_pc_of(idx);
       *cia = pp ? pp : (unsigned)t->ctx.cia; }
     *name = t->name;
     return 1;
@@ -434,9 +483,20 @@ void ppu_prof_stamp(void* vctx, unsigned lr)
     char* p = (char*)vctx - offsetof(ppu_thread_info, ctx);
     ppu_thread_info* t = (ppu_thread_info*)p;
     int in_range = (t >= g_ppu_threads && t < g_ppu_threads + PPU_THREAD_MAX);
-    if (!in_range) { __atomic_store_n(&s_prof_main_pc, lr, __ATOMIC_RELAXED); return; }
+    if (!in_range) { __atomic_store_n(&s_prof_main_ra, (void*)0, __ATOMIC_RELAXED);
+                     __atomic_store_n(&s_prof_main_pc, lr, __ATOMIC_RELAXED); return; }
     /* Read by the profiler's sampling thread: relaxed atomics, not a lock. */
+    __atomic_store_n(&s_prof_ra[t - g_ppu_threads], (void*)0, __ATOMIC_RELAXED);
     __atomic_store_n(&t->prof_pc, lr, __ATOMIC_RELAXED);
+}
+/* (mes) the same breadcrumb, unresolved: `ra` = the dispatcher's own return address into the lifted caller */
+void ppu_prof_stamp_ra(void* vctx, void* ra)
+{
+    if (!ppu_prof_stamp_lazy()) { ppu_prof_stamp(vctx, ppu_prof_resolve_host(ra)); return; }
+    char* p = (char*)vctx - offsetof(ppu_thread_info, ctx);
+    ppu_thread_info* t = (ppu_thread_info*)p;
+    if (!(t >= g_ppu_threads && t < g_ppu_threads + PPU_THREAD_MAX)) { __atomic_store_n(&s_prof_main_ra, ra, __ATOMIC_RELAXED); return; }
+    __atomic_store_n(&s_prof_ra[t - g_ppu_threads], ra, __ATOMIC_RELAXED);
 }
 
 /* Set by _sys_ppu_thread_create around its call into sys_ppu_thread_create:
@@ -547,6 +607,21 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
     fprintf(stderr, "[SYS] sys_ppu_thread_create tid=%llu name=\"%s\" entry=0x%08llX arg=0x%llX stack=0x%X prio=%d%s\n",
             (unsigned long long)thread_id, t->name, (unsigned long long)entry, (unsigned long long)arg,
             stack_size, priority, t->joinable ? "" : " detached");
+    /* PS3_BREAK_THREAD=<name>[,<n>]: stop in a debugger when the game starts that thread the n-th time (default 2), to read who asked
+     * (2026-12-18: "Game State Thread" again = the world reloads) */
+    {
+        static int s_bt_seen; const char* bt = getenv("PS3_BREAK_THREAD");
+        if (bt) {
+            const char* c = strchr(bt, ','); const size_t ln = c ? (size_t)(c - bt) : strlen(bt); const int nth = c ? atoi(c + 1) : 2;
+            if (strlen(t->name) == ln && !memcmp(t->name, bt, ln) && ++s_bt_seen >= nth) { fflush(stderr);
+#ifdef _WIN32
+                __debugbreak();
+#else
+                __builtin_debugtrap();
+#endif
+            }
+        }
+    }
     /* YDKJ: dump the worker arg-object: func_000750A8 (thread body) does
      * this=[arg+0x8], vtable=[arg+0xC], method=[vtable+0]. If this(+0x8) is null
      * the worker dispatches its job on a null object -> construction never runs. */
@@ -706,6 +781,7 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
     if (t) {
         t->exit_status = (int64_t)status;
         if (t->state == PPU_THREAD_STATE_DETACHED) {
+            detached_close_locked(t);
             t->state = PPU_THREAD_STATE_FREE;
             stack_pool_put_locked(t);  /* it never returns to guest code */
         } else {
@@ -713,7 +789,7 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
         }
 
 #ifdef _WIN32
-        SetEvent(t->finish_event);
+        if (t->finish_event) SetEvent(t->finish_event);
 #else
         pthread_mutex_lock(&t->finish_mutex);
         t->finished = 1;
@@ -1533,7 +1609,7 @@ void ps3_thread_dump_now(const char* why)
             if (t->state != PPU_THREAD_STATE_RUNNING && t->state != PPU_THREAD_STATE_DETACHED) continue;
             const ppu_context* c = &t->ctx;
             fprintf(stderr, "[tdump] tid=%-3d %-28s lr=0x%08X sp=0x%08X prof=0x%08X chain:",
-                    i + 1, t->name, (uint32_t)c->lr, (uint32_t)c->gpr[1], t->prof_pc);
+                    i + 1, t->name, (uint32_t)c->lr, (uint32_t)c->gpr[1], prof_pc_of(i));
             uint32_t sp = (uint32_t)c->gpr[1];
             for (int d = 0; d < 14 && sp; d++) {
                 const uint32_t next = td_rd32(sp + 4);      /* low word of the 64-bit back chain */

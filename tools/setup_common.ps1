@@ -29,13 +29,13 @@ if (-not ("PortSetup.Cpu" -as [type])) {
 # The game's title IDs whose 1.04 code is the one this port translates (same PPU hash).
 $script:KnownTitles = @{
     "BCES01143" = "Europe disc"; "BCES01144" = "Europe disc"; "BCES01229" = "Turkey disc";
-    "BCUS98125" = "USA disc"; "NPUA80638" = "USA PSN (digital)"; "NPEA00318" = "Europe PSN (digital)"
+    "BCUS98125" = "USA disc"; "BCAS20181" = "Asia disc"; "NPUA80638" = "USA PSN (digital)"; "NPEA00318" = "Europe PSN (digital)"
 }
 # Players have built and played these (README: EU disc, US disc, Turkey disc, the PSN version 01.03); the others
 # have the same code but nobody has reported on them yet.
-$script:TestedTitles = @("BCES01143", "BCES01229", "BCUS98125", "NPUA80638")
+$script:TestedTitles = @("BCES01143", "BCES01229", "BCUS98125", "BCAS20181", "NPUA80638")
 # The discs whose update packages tools\sony_files.py knows (it downloads them from Sony's servers when RPCS3 has none).
-$script:SonyUpdates = @("BCES01143", "BCES01144", "BCES01229", "BCUS98125")
+$script:SonyUpdates = @("BCES01143", "BCES01144", "BCES01229", "BCUS98125", "BCAS20181")
 
 # A build tool's path, the way tools\port_paths.py finds it for Setup: environment variable
 # (PORT_PYTHON ...), then config.local.json, then tools-cache\ (fetch_tools.ps1). PORT_ONLY_CACHE=1:
@@ -58,38 +58,169 @@ function Get-PortTool([string]$Key) {
     $v
 }
 
-# Download a file: progress lines ("  progress: 45% <what> (12 of 27 MB)"), retried once, checked
-# against a SHA-256 when one is given. Only what Windows has (.NET's HttpWebRequest).
+# The game's copy in game\disc: "whole", "part" (Setup was stopped while it came in: tools\game_source.py's mark says
+# "complete": false until its end) or "" (none). An old link and a copy without a mark count as whole.
+function Get-OwnCopy([string]$Root) {
+    $d = Join-Path $Root "game\disc"
+    if (-not (Test-Path -LiteralPath (Join-Path $d "PS3_GAME"))) { return "" }
+    try { if ([IO.File]::ReadAllText((Join-Path $d ".port-source.json")) -match '"complete":\s*false') { return "part" } } catch {}
+    "whole"
+}
+# What the player chose for a Setup that is not done yet: work\setup-source.txt, one line each: the game, the disc key,
+# the license. Written by tools\setup_build.ps1, deleted when it is done; "inFAMOUS 2.exe" reads it too.
+function Read-SetupPick([string]$Root) {
+    try { $l = [IO.File]::ReadAllLines((Join-Path $Root "work\setup-source.txt")) } catch { return $null }
+    if (-not $l.Count -or -not $l[0] -or -not (Test-Path -LiteralPath $l[0])) { return $null }
+    $k = @(foreach ($i in 1, 2) { if ($i -lt $l.Count -and $l[$i] -and (Test-Path -LiteralPath $l[$i] -PathType Leaf)) { $l[$i] } else { "" } })
+    @{ Source = $l[0]; DiscKey = $k[0]; Rap = $k[1] }
+}
+
+# What is wrong with a request that failed: Kind = "line" (no connection: waiting helps), "server" (it answers, but not
+# now: waiting helps too), "safe" (no safe connection: hardly), "range" (the part that is there does not fit any more),
+# "file" (a file on this PC), "no" (waiting changes nothing); Text = for the player, when there is something to say.
+function Get-NetFault($Err, [string]$What) {
+    $x = $Err.Exception; $web = $null
+    for ($i = $x; $i; $i = $i.InnerException) { if ($i -is [Net.WebException]) { $web = $i } }
+    if (-not $web) {
+        $b = $x.GetBaseException()
+        if ($b.HResult -in -2147024784, -2147024857) {   # 0x80070070, 0x80070027
+            return @{ Kind = "no"; Text = "the drive is full: there is no room for $What. Free some space on it, then press Try again: what is done so far is kept" }
+        }
+        # an IOException with a Win32 error number (0x8007....) is about a file, one without about the connection
+        if ($b -is [Net.Sockets.SocketException] -or ($b -is [IO.IOException] -and ($b.HResult -band 0xFFFF0000L) -ne 0x80070000L)) { return @{ Kind = "line" } }
+        return @{ Kind = "file" }
+    }
+    if ($web.Status -in "TrustFailure", "SecureChannelFailure") {
+        return @{ Kind = "safe"; Text = "Windows could not make a safe connection for $What. Are the PC's date and time right? If they are, try another internet connection, then press Try again" }
+    }
+    if (-not $web.Response) { return @{ Kind = "line" } }
+    $c = [int]$web.Response.StatusCode; $site = $web.Response.ResponseUri.Host
+    if ($c -eq 416) { return @{ Kind = "range" } }
+    if ($c -in 408, 429 -or $c -ge 500) { return @{ Kind = "server"; Text = "$site has a problem ($c)" } }
+    if ($web.Response.Headers["X-RateLimit-Remaining"] -eq "0") {
+        $m = 60
+        try { $m = [Math]::Max(1, [Math]::Ceiling(([long]$web.Response.Headers["X-RateLimit-Reset"] - ([DateTime]::UtcNow - [DateTime]"1970-01-01").TotalSeconds) / 60)) } catch {}
+        return @{ Kind = "no"; Text = "GitHub has answered too many questions from this internet connection. Try again in $m minutes" }
+    }
+    if ($c -in 404, 410) {
+        return @{ Kind = "no"; Text = "$What is not on $site any more ($c). Get the newest version of the port from https://github.com/SamiEnazi/infamous2-port/releases" }
+    }
+    @{ Kind = "no"; Text = "$site does not give out $What ($c). If this is a school's or company's internet connection, try another one, then press Try again" }
+}
+
+# How long to wait before the next try: 3 s, then longer each time up to 30 s; 0 = that was enough. $Passed: the seconds
+# since the last new bytes, $Tries: how often it was tried since then, $Seconds: how long in all.
+function Get-NetWait([double]$Passed, [int]$Tries, [double]$Seconds) {
+    $wait = [Math]::Min(30, 3 * [Math]::Pow(2, $Tries - 1))
+    if ($Passed -lt $Seconds) { return [Math]::Max(0.2, [Math]::Min($Seconds - $Passed, $wait)) }
+    if ($Seconds -ge 300 -and $Tries -le 5) { return $wait }   # (the PC slept for an hour: that was no trying)
+    0
+}
+# 10 minutes without a connection, then it gives up (PORT_NET_WAIT_S: tests only)
+function Get-NetPatience { if ($env:PORT_NET_WAIT_S) { [double]$env:PORT_NET_WAIT_S } else { 600 } }
+
+# Download a file: progress lines ("  progress: 45% <what> (12 of 27 MB)"), checked against a SHA-256 when one is given
+# (then a download that was stopped goes on where it stopped). When the connection is lost it waits for it, up to 10
+# minutes from the last new byte ("  waiting: no internet connection, trying again (3)"), and goes on. What waiting does
+# not cure (not there any more, a full drive, damaged twice) ends it at once, in words for the player. Only what Windows
+# has (.NET's HttpWebRequest).
 function Save-Url([string]$Url, [string]$Out, [string]$What, [string]$Sha256 = "", [long]$Size = 0) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    for ($try = 1; $try -le 2; $try++) {
+    $patience = Get-NetPatience; $quiet = [Diagnostics.Stopwatch]::StartNew()
+    $tries = 0; $most = 0L; $damaged = 0; $fileFaults = 0
+    while ($true) {
+        $req = $null
         try {
             $req = [Net.HttpWebRequest]::Create($Url)
-            $req.UserAgent = "inFAMOUS2-port-setup"; $req.Timeout = 60000; $req.ReadWriteTimeout = 120000
+            $req.UserAgent = "inFAMOUS2-port-setup"; $req.Timeout = 60000; $req.ReadWriteTimeout = 60000
+            $had = if ($Sha256 -and (Test-Path -LiteralPath "$Out.part")) { (Get-Item -LiteralPath "$Out.part").Length } else { 0L }
+            if ($had -and (-not $Size -or $had -lt $Size)) { $req.AddRange($had) } else { $had = 0L }
             $resp = $req.GetResponse()
-            $total = if ($resp.ContentLength -gt 0) { $resp.ContentLength } else { $Size }
-            $in = $resp.GetResponseStream(); $fs = [IO.File]::Create("$Out.part")
+            if ([int]$resp.StatusCode -ne 206) { $had = 0L }   # (this server sends it all again)
+            $total = if ($resp.ContentLength -gt 0) { $had + $resp.ContentLength } else { $Size }
+            $in = $resp.GetResponseStream(); $fs = $null
             try {
-                $buf = New-Object byte[] 1048576; $done = 0L; $last = Get-Date
+                $fs = [IO.File]::Open("$Out.part", $(if ($had) { "Append" } else { "Create" }), "Write")
+                $buf = New-Object byte[] 1048576; $done = $had; $last = Get-Date
                 while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
                     $fs.Write($buf, 0, $n); $done += $n
+                    if ($done -gt $most) { $most = $done; $tries = 0; $quiet.Restart() }
                     if (((Get-Date) - $last).TotalSeconds -ge 1) {
                         $last = Get-Date
                         if ($total -gt 0) { "  progress: {0}% {1} ({2:N0} of {3:N0} MB)" -f [int][Math]::Min(99, 100 * $done / $total), $What, ($done / 1MB), ($total / 1MB) }
                         else { "  {0}: {1:N0} MB" -f $What, ($done / 1MB) }
                     }
                 }
-            } finally { $fs.Close(); $in.Close(); $resp.Close() }
+            } finally { if ($fs) { $fs.Close() }; $req.Abort(); $in.Close(); $resp.Close() }
+            # (a connection that is cut can look like the end of the file)
+            if ($resp.ContentLength -gt 0 -and $done -lt $total) { throw (New-Object Net.WebException "the connection was cut after $done of $total bytes") }
             if ($Sha256) {
                 $h = (Get-FileHash -LiteralPath "$Out.part" -Algorithm SHA256).Hash
-                if ($h -ne $Sha256) { Remove-Item -LiteralPath "$Out.part"; throw "$What has the wrong SHA-256 ($h)" }
+                if ($h -ne $Sha256) {
+                    Remove-Item -LiteralPath "$Out.part"
+                    if (++$damaged -ge 2) { break }
+                    "  ${What}: arrived damaged (SHA-256 $h), downloading it once more"
+                    $most = 0L; continue
+                }
             }
             Move-Item -Force -LiteralPath "$Out.part" -Destination $Out
             return
         } catch {
-            if ($try -eq 2) { throw "downloading $What failed: $($_.Exception.Message). Check the internet connection and try again." }
-            "  ${What}: $($_.Exception.Message) -- trying once more"
-            Start-Sleep -Seconds 3
+            if ($req) { $req.Abort() }
+            $f = Get-NetFault $_ $What; $why = $_.Exception.GetBaseException().Message.Trim().TrimEnd('.')
+            $tries++; $wait = Get-NetWait $quiet.Elapsed.TotalSeconds $tries $patience
+            if ($f.Kind -eq "range") { Remove-Item -LiteralPath "$Out.part" -ErrorAction SilentlyContinue; if ($tries -le 2) { continue }; $f.Kind = "server"; $f.Text = "$What can't be continued" }
+            if ($f.Kind -eq "file") {
+                if (++$fileFaults -ge 3) { throw "$What could not be written ($why). Is the port's folder one of your own (not Program Files), and is there room on the drive? Then press Try again" }
+                "  ${What}: $why -- trying once more"
+                Start-Sleep -Seconds 3
+                continue
+            }
+            if ($f.Kind -eq "no" -or ($f.Kind -eq "safe" -and $tries -ge 3)) { "  details: $why ($Url)"; throw $f.Text }
+            if (-not $wait) {
+                "  details: $why ($Url)"
+                $so = if ($most) { ", after $([int][Math]::Floor($most / 1MB)) MB of it" } else { "" }
+                if ($f.Kind -eq "server") { throw "$($f.Text), so $What could not be downloaded. Wait a while, then press Try again: what is done so far is kept" }
+                throw "no internet connection for $([Math]::Max(1, [int]($patience / 60))) minutes while downloading $What$so. Check the connection, then press Try again: what is done so far is kept"
+            }
+            if ($tries -eq 1) { "  ${What}: $why" }
+            "  waiting: $(if ($f.Kind -eq 'server') { $f.Text } else { 'no internet connection' }), trying again ($tries)"
+            Start-Sleep -Milliseconds ([int](1000 * $wait))
+        }
+    }
+    throw "$What arrived damaged twice, so it is not used. Something on the way changes it. Try again later, or with another internet connection"
+}
+
+# The text at an address (GitHub's list of releases), with the same patience: $Seconds in all without a connection.
+# Returns only the text; the "waiting:" lines go to the window and the log with Write-Host. $Accept: that header.
+function Get-UrlText([string]$Url, [string]$What = "the answer from GitHub", [double]$Seconds = 0, [string]$Accept = "") {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    if ($Seconds -le 0) { $Seconds = Get-NetPatience }
+    $quiet = [Diagnostics.Stopwatch]::StartNew()
+    for ($tries = 1; ; $tries++) {
+        $req = $null
+        try {
+            $req = [Net.HttpWebRequest]::Create($Url)
+            $req.UserAgent = "inFAMOUS2-port-setup"
+            if ($Accept) { $req.Accept = $Accept }
+            $req.Timeout = [int](1000 * [Math]::Max(1, [Math]::Min(30, $Seconds))); $req.ReadWriteTimeout = $req.Timeout
+            $resp = $req.GetResponse()
+            $m = New-Object IO.MemoryStream
+            try { $resp.GetResponseStream().CopyTo($m) } finally { $resp.Close() }
+            if ($resp.ContentLength -gt 0 -and $m.Length -lt $resp.ContentLength) { throw (New-Object Net.WebException "the connection was cut") }
+            return [Text.Encoding]::UTF8.GetString($m.ToArray())
+        } catch {
+            if ($req) { $req.Abort() }
+            $f = Get-NetFault $_ $What; $why = $_.Exception.GetBaseException().Message.Trim().TrimEnd('.')
+            $wait = Get-NetWait $quiet.Elapsed.TotalSeconds $tries $Seconds
+            if ($f.Kind -in "no", "range" -or ($f.Kind -eq "safe" -and $tries -ge 3)) { Write-Host "  details: $why ($Url)"; throw $(if ($f.Text) { $f.Text } else { "$What could not be read ($why)" }) }
+            if (-not $wait) {
+                Write-Host "  details: $why ($Url)"
+                if ($f.Kind -eq "server") { throw "$($f.Text). Wait a while, then press Try again" }
+                throw "$(([Uri]$Url).Host) could not be reached: there is no internet connection. Check it, then press Try again"
+            }
+            Write-Host "  waiting: $(if ($f.Kind -eq 'server') { $f.Text } else { 'no internet connection' }), trying again ($tries)"
+            Start-Sleep -Milliseconds ([int](1000 * $wait))
         }
     }
 }
@@ -153,7 +284,15 @@ function Resolve-GameFolder([string]$Path, [string]$Rpcs3 = "") {
     $hdd = Get-Rpcs3Dir $p "dev_hdd0"
     if ($hdd) { foreach ($id in $ids) { $c = Join-Path $hdd "game\$id"; if (Get-GameRoot $c) { return $c } } }
     try {
-        foreach ($d in Get-ChildItem -LiteralPath $p -Directory -ErrorAction Stop) { if (Get-GameRoot $d.FullName) { return $d.FullName } }
+        # (a folder of many games: inFAMOUS 2 when it is among them, else the first)
+        $first = ""
+        foreach ($d in Get-ChildItem -LiteralPath $p -Directory -ErrorAction Stop) {
+            $g = Get-GameRoot $d.FullName
+            if (-not $g) { continue }
+            try { if ($script:KnownTitles[[string](Read-Sfo (Join-Path $g "PARAM.SFO"))["TITLE_ID"]]) { return $d.FullName } } catch {}
+            if (-not $first) { $first = $d.FullName }
+        }
+        if ($first) { return $first }
     } catch {}
     $p
 }
@@ -247,15 +386,70 @@ function Get-FirmwareVersion([string]$DevFlash) {
 # dev_hdd0\home\<user>\exdata. Only the file NAMES are looked at, never what is in them. The license file's
 # path, or $null.
 function Find-DigitalLicense([string]$Rpcs3, [string]$ContentId) {
-    $hdd = Get-Rpcs3Dir $Rpcs3 "dev_hdd0"
-    if (-not $hdd -or -not $ContentId) { return $null }
-    foreach ($u in Get-ChildItem -LiteralPath (Join-Path $hdd "home") -Directory -ErrorAction SilentlyContinue) {
+    if (-not $ContentId) { return $null }
+    $dirs = @(Get-Rpcs3Exdata $Rpcs3)
+    foreach ($d in $dirs) {
         foreach ($ext in ".rap", ".rif") {
-            $f = Join-Path $u.FullName ("exdata\" + $ContentId + $ext)
+            $f = Join-Path $d ($ContentId + $ext)
             if (Test-Path -LiteralPath $f -PathType Leaf) { return $f }
         }
     }
+    # (GitHub #173 #175) none named for this content ID: a .rap for the same product under another title ID (the same
+    # label after the title ID, e.g. NPEA00319_00-TRIALSHP06021747 for NPEA00318_00-TRIALSHP06021747), else for the
+    # same title ID. Only a name match: ps3tool tries it, with every other .rap there, and keeps the one that unlocks it.
+    $c = $ContentId.ToUpperInvariant()
+    if ($c.Length -gt 16) {
+        foreach ($same in { param($n) $n.Length -gt 16 -and $n.Substring(16) -eq $c.Substring(16) }, { param($n) $n.Length -ge 16 -and $n.Substring(7, 9) -eq $c.Substring(7, 9) }) {
+            foreach ($d in $dirs) {
+                foreach ($f in Get-ChildItem -LiteralPath $d -Filter "*.rap" -File -ErrorAction SilentlyContinue) {
+                    if (& $same ([IO.Path]::GetFileNameWithoutExtension($f.Name).ToUpperInvariant())) { return $f.FullName }
+                }
+            }
+        }
+    }
     $null
+}
+
+# RPCS3's exdata folders (one per PS3 user; where it keeps the licenses), for ps3tool to look in (PS3_RAP_DIR).
+function Get-Rpcs3Exdata([string]$Rpcs3) {
+    $hdd = if ($Rpcs3) { Get-Rpcs3Dir $Rpcs3 "dev_hdd0" } else { $null }
+    if (-not $hdd) { return @() }
+    @(Get-ChildItem -LiteralPath (Join-Path $hdd "home") -Directory -ErrorAction SilentlyContinue |
+      ForEach-Object { Join-Path $_.FullName "exdata" } | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+}
+
+# A PSN EBOOT's content ID, from the NPD block in its SELF header's control info: the name its license (.rap) has
+# (EP9000-NPEA00318_00-TRIALSHP06021747). A PSN copy's PARAM.SFO can have no CONTENT_ID (GitHub #173 #175: the
+# license was then handed over as ".rap"), so this names it. Only the EBOOT's header is read; "" when there is no NPD.
+function Get-NpdContentId([string]$Eboot) {
+    if (-not $Eboot -or -not (Test-Path -LiteralPath $Eboot -PathType Leaf)) { return "" }
+    try {
+        $fs = [IO.File]::OpenRead($Eboot)
+        try { $b = New-Object byte[] 0x8000; $n = $fs.Read($b, 0, $b.Length) } finally { $fs.Dispose() }
+        if ($n -lt 0x70 -or $b[0] -ne 0x53 -or $b[1] -ne 0x43 -or $b[2] -ne 0x45 -or $b[3] -ne 0) { return "" }
+        # (big-endian 64-bit fields at 0x58 / 0x60: the control info's offset and size; the high halves are 0)
+        $be = { param($o) ([int64]$b[$o] -shl 24) -bor ([int64]$b[$o + 1] -shl 16) -bor ([int64]$b[$o + 2] -shl 8) -bor [int64]$b[$o + 3] }
+        $off = & $be 0x5C; $end = [math]::Min($off + (& $be 0x64), $n)
+        for ($i = $off; $i + 0x40 -le $end; $i++) {
+            if ($b[$i] -eq 0x4E -and $b[$i + 1] -eq 0x50 -and $b[$i + 2] -eq 0x44 -and $b[$i + 3] -eq 0) {
+                return ([Text.Encoding]::ASCII.GetString($b, $i + 0x10, 0x30)).Split([char]0)[0]
+            }
+        }
+    } catch {}
+    ""
+}
+
+# A PSN copy's content ID: its PARAM.SFO's CONTENT_ID, else its EBOOT's (Get-NpdContentId). $Dir: the game's folder
+# (USRDIR in it, or PS3_GAME\USRDIR). "" when neither says.
+function Get-PsnContentId([string]$Dir) {
+    if (-not $Dir -or -not (Test-Path -LiteralPath $Dir -PathType Container)) { return "" }
+    foreach ($g in $Dir, (Join-Path $Dir "PS3_GAME")) {
+        $sfo = Join-Path $g "PARAM.SFO"
+        if (Test-Path -LiteralPath $sfo) { try { $c = [string](Read-Sfo $sfo)["CONTENT_ID"]; if ($c) { return $c } } catch {} }
+        $c = Get-NpdContentId (Join-Path $g "USRDIR\EBOOT.BIN")
+        if ($c) { return $c }
+    }
+    ""
 }
 
 # A digital (PSN) copy used to need a PS3_GAME folder made by hand (README before v0.5.6): PARAM.SFO,
@@ -283,7 +477,8 @@ function Get-GameFileProblems([string]$Disc, [string]$Title) {
     $where = if ($gr -eq $Disc) { "USRDIR\cache\psarc" } else { "PS3_GAME\USRDIR\cache\psarc" }
     $need = @("core.psarc", "music.psarc")
     $opt = @("install1\infamous1.psarc_s", "install2\infamous2.psarc_s")
-    if ($Title -like "BC*") { $need += $opt; $opt = @() }
+    # (a copy the Ability Manager's "Unlocker" has unpacked has these two moved away and their files loose in USRDIR)
+    if ($Title -like "BC*" -and -not (Test-Path -LiteralPath (Join-Path $gr "USRDIR\all_shaders.xpps") -PathType Leaf)) { $need += $opt; $opt = @() }
     $missing = @(); $bad = @()
     foreach ($f in $need + $opt) {
         $p = Join-Path $dir $f
@@ -396,6 +591,8 @@ function Get-GameSource([string]$Path, [string]$Rpcs3 = "") {
         }
         $o.Layout = if (Test-DigitalFolder $f) { "psn" } else { "disc" }
         try { $o.Sfo = Read-Sfo (Join-Path $gr "PARAM.SFO"); $o.Title = [string]$o.Sfo["TITLE_ID"] } catch { $o.Problem = "its PARAM.SFO can't be read" }
+        # a PSN copy's content ID names its license: PARAM.SFO's, else its EBOOT's (GitHub #173 #175)
+        if ($o.Title -like "NP*") { $o.ContentId = Get-PsnContentId $gr }
         return $o
     }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { $o.Problem = "$Path is not there"; return $o }
@@ -439,6 +636,38 @@ function Find-RapNear([string]$Source, [string]$ContentId) {
     $null
 }
 
+# What kind of drive a path is on: "a hard disk", "an SSD", or "" (Windows does not say: a USB stick, a RAID ...)
+function Get-DriveKind([string]$Path) {
+    try {
+        $l = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path)).Substring(0, 1)
+        $ns = "root\Microsoft\Windows\Storage"
+        $n = @(Get-CimInstance -Namespace $ns -ClassName MSFT_Partition -OperationTimeoutSec 20 -ErrorAction Stop | Where-Object { "$($_.DriveLetter)" -eq $l })[0].DiskNumber
+        $m = @(Get-CimInstance -Namespace $ns -ClassName MSFT_PhysicalDisk -OperationTimeoutSec 20 -ErrorAction Stop | Where-Object { $_.DeviceId -eq "$n" })[0].MediaType
+        if ($m -eq 3) { return "a hard disk" } elseif ($m -eq 4) { return "an SSD" }
+    } catch {}
+    ""
+}
+# How long an install takes on this PC, for the player: "about 5 to 12 minutes on this PC (10 cores, a hard disk)".
+# From the logs of real installs (14 and 10 cores): compiling takes about 28 core-minutes, translating the game and
+# preparing its shaders 5, the rest 2 minutes; the copy goes on beside it (9 GB: under a minute on an SSD, about 5 on a
+# hard disk). A slower or faster processor: the two factors. tools\installer\plan.cpp has the same numbers (it can't ask
+# for the drive).
+$script:FixedMinutes = 2; $script:TranslateCoreMinutes = 5; $script:CompileCoreMinutes = 28; $script:Fastest = 0.8; $script:Slowest = 1.6
+function Get-SetupTime([string]$Root, [string]$Source) {
+    $cores = 0
+    try { $cores = [int](@(Get-CimInstance Win32_Processor -OperationTimeoutSec 20 -ErrorAction Stop) | Measure-Object NumberOfCores -Sum).Sum } catch {}
+    if ($cores -le 0) { $cores = [math]::Max(1, [int]([Environment]::ProcessorCount / 2)) }
+    $t = $script:FixedMinutes + $script:TranslateCoreMinutes / $cores + $script:CompileCoreMinutes / (Get-BuildJobs).Jobs
+    $from = [math]::Max(3, [math]::Floor($t * $script:Fastest)); $to = [math]::Ceiling($t * $script:Slowest)
+    $kind = Get-DriveKind $Root
+    $slow = @($kind, $(if ($Source -and [IO.Path]::GetPathRoot($Source) -ne [IO.Path]::GetPathRoot($Root)) { Get-DriveKind $Source })) -contains "a hard disk"
+    $whole = (Get-OwnCopy $Root) -eq "whole"
+    if ($slow -and -not $whole) { $from = [math]::Max(5, $from); $to = [math]::Max(12, $to) }   # (the 9 GB then take longer than the build)
+    $on = "on this PC ($cores core$(if ($cores -ne 1) { 's' })$(if ($slow) { ', a hard disk' } elseif ($kind) { ", $kind" }))"
+    if ($whole -and (Test-Path -LiteralPath (Join-Path $Root "work\port\.lift"))) { return "2 to $to minutes ${on}: only what changed is made again" }
+    "about $from to $to minutes $on"
+}
+
 # One row per check: Ok (true/false/$null = a note, never blocking), Name, Detail
 #   -Disc: the one pick (a game folder, an .iso, a .pkg; the port's own game\disc on an update)
 #   -DiscKey / -Rap: the files Setup asked for (an encrypted image's disc key, a PSN copy's license)
@@ -449,20 +678,27 @@ function Get-SetupChecks([string]$Disc, [string]$Rpcs3, [string]$DiscKey = "", [
 
     # --- this PC
     Add ([Environment]::Is64BitOperatingSystem) "64-bit Windows" ([Environment]::OSVersion.VersionString)
+    # (cpu-compat) AVX2 = the default game module; SSE4.2 without AVX2 = Setup builds Infamous2Game_v2.dll (tools\build_module.py
+    # --isa auto), slower but it plays: a note, not a stop. Below SSE4.2 (x86-64-v2) nothing runs. 40 = PF_AVX2, 38 = PF_SSE4_2.
     $avx2 = [PortSetup.Cpu]::IsProcessorFeaturePresent(40)
-    Add $avx2 "CPU with AVX2" $(if ($avx2) { "yes" } else { "the port is built for AVX2 CPUs (Intel 4th gen / AMD Ryzen or newer)" })
-    $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+    $sse42 = [PortSetup.Cpu]::IsProcessorFeaturePresent(38)
+    Add $(if ($avx2) { $true } else { $null }) "Processor" $(if ($avx2) { "AVX2: yes" } elseif ($sse42) { "no AVX2: Setup builds the version for older processors (slower, but it plays)" } else { "Windows does not report SSE4.2 or AVX2 here: the game checks the processor itself when it starts (it needs SSE4.2: Intel Core from 2009 / AMD from 2011 or newer)" })
+    $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 20).TotalPhysicalMemory / 1GB)
     Add $(if ($ram -ge 16) { $true } else { $null }) "Memory" "$ram GB$(if ($ram -lt 16) { ' (16 GB or more recommended: the build is large)' })"
+    try { Add $true "Time" (Get-SetupTime $root $Disc) } catch {}
     $drive = (Get-Item -LiteralPath $root).PSDrive
     $free = [math]::Round($drive.Free / 1GB)
     $own = Join-Path $root "game\disc"
-    $ownCopy = (Test-Path -LiteralPath (Join-Path $own ".port-source.json")) -and -not ((Get-Item -LiteralPath $own -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+    $ownCopy = (Get-OwnCopy $root) -eq "whole" -and (Test-Path -LiteralPath (Join-Path $own ".port-source.json")) -and -not ((Get-Item -LiteralPath $own -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
     $needGb = if ($ownCopy) { 6 } else { 16 }
+    if ((Get-OwnCopy $root) -eq "part") {   # (what the last try copied counts)
+        try { $needGb = [math]::Max(6, 16 - [math]::Floor((Get-ChildItem -LiteralPath $own -Recurse -File -Force | Measure-Object Length -Sum).Sum / 1GB)) } catch {}
+    }
     Add $(if ($free -ge $needGb) { $true } else { $null }) "Free disk space on $($drive.Name):" "$free GB (about $needGb GB needed: $(if (-not $ownCopy) { 'your game''s files, about 9 GB, are copied into the port''s folder; ' })the build needs about 5 GB, and keeps about 3 GB for quick updates)"
     # (v0.6.0) the port's folder holds everything itself, no link out: any local drive works. A network drive is
     # too slow for the build (and the game reads its files from there).
     $fsProblem = Get-DriveProblem $root
-    if ($fsProblem -eq "a network drive") { Add $false "Port folder's drive" "the port's folder is on a network drive. Put Setup.exe in a folder on a drive in this PC, for example C:\Games\inFAMOUS2, and run it again" }
+    if ($fsProblem -eq "a network drive") { Add $false "Port folder's drive" "the port's folder is on a network drive. Put it in a folder on a drive in this PC, for example C:\Games\inFAMOUS2, and run Setup again" }
     elseif ($fsProblem) { Add $null "Port folder's drive" "$fsProblem (it works; an internal NTFS drive builds faster)" }
     else { Add $true "Port folder's drive" "a local drive" }
     # The build tools (the compilers, cmd) can't take every folder name (GitHub #19, #34: "&", other alphabets, very
@@ -483,6 +719,7 @@ function Get-SetupChecks([string]$Disc, [string]$Rpcs3, [string]$DiscKey = "", [
         $mb = [math]::Round(((@($man.assets) | Measure-Object -Property size -Sum).Sum) / 1MB)
         Add $(if ($sp.Engine -and $sp.Llvm -and $sp.Python) { $true } else { $null }) "The port's tools" $(
             if ($sp.Engine -and $sp.Llvm -and $sp.Python) { "tools-cache\slim (the engine, clang + lld, Python)" }
+            elseif (-not @($man.assets | Where-Object { -not (Test-SlimLocal $_) }).Count) { "in this folder already (setup-files): the prebuilt engine, clang + lld and Python ($mb MB, nothing to download, nothing is installed)" }
             else { "downloaded during the build from the GitHub release $($man.release): the prebuilt engine, clang + lld and Python ($mb MB, nothing is installed)" })
     } catch { Add $false "The port's tools" "$($_.Exception.Message)" }
 
@@ -539,6 +776,14 @@ function Get-SetupChecks([string]$Disc, [string]$Rpcs3, [string]$DiscKey = "", [
             $ownUpd = ($v -eq "01.04" -or ($digital -and $v -eq "01.03")) -and (Test-Path -LiteralPath (Join-Path $u "USRDIR\EBOOT.BIN"))
         }
     }
+    # files the player downloaded from Sony into the "Sony files" folder (by size here; sony_files.py checks them)
+    $mineFw = $false; $mineUpd = $false
+    try {
+        . (Join-Path $PSScriptRoot "sony_links.ps1")
+        $sl = @(Get-SonyLinks $title)
+        $mineFw = [bool](Get-SonyOwnFile $sl[0])
+        $mineUpd = $title -like "BC*" -and $sl.Count -gt 1 -and -not @($sl | Select-Object -Skip 1 | Where-Object { -not (Get-SonyOwnFile $_) }).Count
+    } catch {}
     $ownFw = -not (@("liblv2", "libsysmodule", "libsre") | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root "game\dev_flash\sys\external\$_.sprx")) })
     $rpOk = [bool]$Rpcs3 -and (Test-Path -LiteralPath (Join-Path $Rpcs3 "rpcs3.exe"))
     if ($Rpcs3 -and -not $rpOk) { Add $null "RPCS3" "no rpcs3.exe in ${Rpcs3}: not used" }
@@ -552,6 +797,7 @@ function Get-SetupChecks([string]$Disc, [string]$Rpcs3, [string]$DiscKey = "", [
     if ($rpFw) { $v = Get-FirmwareVersion $rpFlash; if ($v -and $v -ne "4.93") { $rpFwOther = $v; $rpFw = $false } }
     if ($ownFw) { Add $true "PS3 firmware files" "in game\dev_flash" }
     elseif ($rpFw) { Add $true "PS3 firmware files" "copied from RPCS3 ($rpFlash)" }
+    elseif ($mineFw) { Add $true "PS3 firmware files" "your own download, in the folder 'Sony files'" }
     else { Add $null "PS3 firmware files" "downloaded from Sony's servers during the build: the system software 4.93 (197 MB), of which the 3 modules the build translates are kept$(if ($rpFwOther) { " (RPCS3 has firmware ${rpFwOther}: not used, the port is made with 4.93)" })" }
     $fwv = if ($ownFw) { Get-FirmwareVersion (Join-Path $root "game\dev_flash") } else { $null }
     if ($fwv -and $fwv -ne "4.93") { Add $null "PS3 firmware version" "$fwv. The port is tested with 4.93: if the build stops at [firmware], delete the port's game\dev_flash folder and press Try again (Setup then gets 4.93 from Sony's servers)" }
@@ -566,7 +812,7 @@ function Get-SetupChecks([string]$Disc, [string]$Rpcs3, [string]$DiscKey = "", [
             $dver = if ($src.Kind -eq "folder" -and $sfo) { [string]$sfo["APP_VER"] } else { "" }
             if ($ownUpd) { Add $true "Digital game" "in game\dev_hdd0\game\$title" }
             elseif ($src.Kind -eq "folder" -and $dver -and $dver -ne "01.03") { Add $false "Digital game" "this PSN copy is version $dver; the port needs 01.03 (the PSN version's last update: install it in RPCS3, File > Install Packages, and choose RPCS3's $title folder)" }
-            $cid = if ($src.ContentId) { $src.ContentId } elseif ($sfo) { [string]$sfo["CONTENT_ID"] } elseif ($ownUpd) { [string](Read-Sfo (Join-Path $root "game\dev_hdd0\game\$title\PARAM.SFO"))["CONTENT_ID"] } else { "" }
+            $cid = if ($src.ContentId) { $src.ContentId } elseif ($sfo -and $sfo["CONTENT_ID"]) { [string]$sfo["CONTENT_ID"] } elseif ($ownUpd) { Get-PsnContentId (Join-Path $root "game\dev_hdd0\game\$title") } else { "" }
             $unlocked = Test-Path -LiteralPath (Join-Path $root "eboot\EBOOT_upd104.elf")
             if (-not $unlocked) { try { . (Join-Path $PSScriptRoot "decrypt.ps1"); if (Get-DecryptorTemplate) { $unlocked = $true } } catch {} }
             $lic = if ($rpOk -and $cid) { Find-DigitalLicense $Rpcs3 $cid } else { $null }
@@ -580,12 +826,14 @@ function Get-SetupChecks([string]$Disc, [string]$Rpcs3, [string]$DiscKey = "", [
             if ($unlocked) { Add $null "License (.rap)" "not needed: the game's code is unlocked already" }
             elseif ($canRap -ne $false -and $Rap -and (Test-Path -LiteralPath $Rap -PathType Leaf)) { Add $true "License (.rap)" "$(Split-Path -Leaf $Rap) (handed to ps3tool with the game's code)" }
             elseif ($canRap -ne $false -and $ownLic -and (Test-Path -LiteralPath $ownLic)) { Add $true "License (.rap)" "in game\gamedata\...\exdata ($cid.rap)" }
-            elseif ($lic) { Add $true "License (.rap)" "in RPCS3 ($(Split-Path -Leaf $lic)): RPCS3 unlocks the game's code with it" }
+            elseif ($lic -and $canRap -and (Split-Path -Leaf $lic) -notlike "$cid.*") { Add $null "License (.rap)" "RPCS3 has no $cid.rap, but it has $(Split-Path -Leaf $lic) (the same game under another code?). ps3tool tries it, and every other .rap there, and uses the one that unlocks the game; if none does, the build stops and says so" }
+            elseif ($lic) { Add $true "License (.rap)" "in RPCS3 ($(Split-Path -Leaf $lic)): $(if ($canRap) { 'ps3tool' } else { 'RPCS3' }) unlocks the game's code with it" }
             elseif ($canRap -eq $false) { Add $false "Digital game" (Get-PsnCant $title) }
             elseif ($canRap) { Add $false "License (.rap)" "the PSN version's code is unlocked with your license for it: choose your $(if ($cid) { "$cid.rap" } else { '.rap' }) file (the one RPCS3 or your PS3 uses for this game)" }
             else { Add $null "License (.rap)" "the PSN version's code is unlocked with your license for it. Whether this version can use a .rap file is checked when the port's tools are downloaded, before anything is copied; the file is asked for only if it can" }
         } elseif ($ownUpd) { Add $true "Game update 1.04" "in game\dev_hdd0\game\$title" }
         elseif ($rpUpd) { Add $true "Game update 1.04" "copied from RPCS3 ($upd)" }
+        elseif ($mineUpd) { Add $true "Game update 1.04" "your own downloads, in the folder 'Sony files'" }
         elseif ($script:SonyUpdates -contains $title) {
             Add $null "Game update 1.04" "downloaded from Sony's servers during the build: the updates 1.01, 1.03 and 1.04 (236 MB)$(if ($ver) { " (RPCS3 has version $ver)" })"
         } else { Add $false "Game update 1.04" "Setup knows no update packages for $title" }
@@ -603,11 +851,37 @@ function Get-SetupChecks([string]$Disc, [string]$Rpcs3, [string]$DiscKey = "", [
                        $(if ($dDrop.Count) { "$(& $nf $dDrop.Count) in the dlc folder" }),
                        $(if ($dOwn.Count) { "$(& $nf $dOwn.Count) in the port's folder already" })) | Where-Object { $_ }
             $lic = Get-DlcNeedLicense (@($dRp) + @($dSrc) + @($dDrop) + @($dOwn))
-            if ($parts) { Add $true "DLC" "$($parts -join '; ')$(if ($lic) { '. Some of this DLC needs its license (.rap): not supported yet' })" }
+            if ($parts) { Add $true "DLC" "$($parts -join '; ')$(if ($lic) { '. Some of it is bound to a license (.rap): it unlocks as it is, no need to decrypt it' })" }
             else { Add $null "DLC" "none (optional: install your DLC in RPCS3 and run Setup again, or put its unlock files, *.edat, in the port's dlc folder)" }
         } catch {}
     }
     $ps3tool = Join-Path $root "tools\ps3tool.py"
     Add $null "ps3tool" $(if (Test-Path -LiteralPath $ps3tool) { "tools\ps3tool.py (unpacks and decrypts your game's files)" } else { "downloaded from GitHub during the build (tools\ps3tool.py: unpacks and decrypts your game's files)" })
     , $rows
+}
+
+# (specs, 2026-12-07) How many compile jobs the build runs at once (PORT_JOBS), from what Windows reports, never a
+# timing: the physical cores (Win32_Processor NumberOfCores) and the memory free right now (Win32_OperatingSystem
+# FreePhysicalMemory, Windows' "available"). Each job is one clang compiling one lifted chunk of the game: the
+# largest (ppu_recomp_004.cpp, ~12 MB of C++) peaked at 740 MB, 789 MB in the PGO training build (measured once,
+# 2026-12-07, alone; a compile's memory follows the code, not the PC's load), so 1 GB a job is assumed, and 1.5 GB
+# stays for Windows, Setup and the build's driver. jobs = max(1, min(cores, floor((free MB - 1536) / 1024))).
+# Before: 8 on every PC (an 8 GB PC with 5 GB free could run 8 x 0.8 GB). PORT_JOBS set by the caller (or -Jobs)
+# wins. Returns @{ Jobs; Why }.
+# (2026-12-23) The free memory is the smaller of two: the RAM that is free, and what Windows can still promise to
+# programs (FreeVirtualMemory: RAM + page file - what they have asked for). With a small page file the second runs out
+# first: 11 compiles on a PC with 13 GB of RAM free, and Windows gave neither the compiler nor the copy any more.
+function Get-BuildJobs([int]$Override = 0) {
+    $perJobMb = 1024; $reserveMb = 1536
+    if ($Override -gt 0) { return @{ Jobs = $Override; Why = "$Override (-Jobs)" } }
+    if ($env:PORT_JOBS -and [int]$env:PORT_JOBS -gt 0) { return @{ Jobs = [int]$env:PORT_JOBS; Why = "$($env:PORT_JOBS) (PORT_JOBS set)" } }
+    $cores = 0; $freeMb = 0; $totMb = 0; $kind = "free"
+    try { $cores = [int](@(Get-CimInstance Win32_Processor -OperationTimeoutSec 20 -ErrorAction Stop) | Measure-Object NumberOfCores -Sum).Sum } catch {}
+    if ($cores -le 0) { $cores = [math]::Max(1, [int]([Environment]::ProcessorCount / 2)) }
+    try { $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 20 -ErrorAction Stop; $freeMb = [int]($os.FreePhysicalMemory / 1024); $totMb = [int]($os.TotalVisibleMemorySize / 1024)
+          $canMb = [int]($os.FreeVirtualMemory / 1024); if ($canMb -gt 0 -and $canMb -lt $freeMb) { $freeMb = $canMb; $kind = "free with the page file" } } catch {}
+    $ramJobs = if ($freeMb -gt 0) { [math]::Max(1, [math]::Floor(($freeMb - $reserveMb) / $perJobMb)) } else { 4 }
+    $jobs = [int][math]::Max(1, [math]::Min($cores, $ramJobs))
+    @{ Jobs = $jobs; Why = ("{0} = min({1} physical cores, ({2:N1} GB {5} of {3:N1} GB - 1.5 GB) / 1 GB a job = {4}); PORT_JOBS=<n> overrides" -f
+                            $jobs, $cores, ($freeMb / 1024), ($totMb / 1024), $ramJobs, $kind) }
 }

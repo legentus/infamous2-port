@@ -7,15 +7,18 @@
  *
  * Backend selection:
  *   - Windows default: WASAPI (via mmdeviceapi)
- *   - Everywhere else / if PS3RECOMP_AUDIO_USE_SDL2 defined: SDL2 audio
+ *   - Everywhere else / if PS3RECOMP_AUDIO_USE_SDL defined: SDL3 audio
  *
- * Define PS3RECOMP_AUDIO_USE_SDL2 to force SDL2 backend on Windows.
+ * Define PS3RECOMP_AUDIO_USE_SDL (or the older PS3RECOMP_AUDIO_USE_SDL2) to
+ * force the SDL backend on Windows.
  */
 
 #include "../../runtime/memory/vm.h"   /* vm_commit */
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include "cellAudio.h"
 #include "../../include/ps3emu/ps3_toggles.h"   /* PS3_AUDIO_VOLUME live (PS3_TOGGLE_FILE) */
+#include "pc_guns_sound.h"
+#include "pc_fp_air.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_read64, vm_write32 */
 #include <stdio.h>
 #include <string.h>
@@ -23,6 +26,30 @@
 #include <stdint.h>
 #include <math.h>
 #include <ctype.h>
+#ifdef __linux__
+/* (GitHub #101) The PipeWire-or-PulseAudio choice is SDL3's own now: its "pipewire" driver is tried first and
+ * steps aside (to "pulseaudio") when PipeWire lists no audio devices -- Ubuntu 22.04 and others run PipeWire for
+ * screen sharing next to PulseAudio -- or is older than 1.0. The hand pick SDL2 needed (pipewire when the
+ * pipewire-pulse process ran and its socket was there) is gone. SDL_AUDIO_DRIVER=<name> (SDL2's
+ * SDL_AUDIODRIVER too: SDL3 reads the old name when the new one is unset) still chooses. */
+
+/* (GitHub #122, #120) SDL's audio init runs on a game thread (cellAudioInit) while cellPad's controller
+ * thread and the window's event pump (RSX thread) call into SDL. SDL's init is not made for that, and
+ * sdl2-compat (SteamOS, Bazzite) keeps lists without a lock: #122's Bazzite log aborts with "corrupted size
+ * vs. prev_size" at exactly this point, just after a controller was opened. So the init and the device open
+ * take the lock cellPad already holds around its own SDL work and the pump's queue drain (a pump that finds
+ * it held skips one 4 ms pass). Weak: the audio tests build this file without cellPad.c.
+ * PS3_AUDIO_SDL_LOCK=0 = without it, as before. */
+void cellPad_host_sdl_lock(void) __attribute__((weak));
+void cellPad_host_sdl_unlock(void) __attribute__((weak));
+static int audio_sdl_lock(void)
+{
+    const char* e = getenv("PS3_AUDIO_SDL_LOCK");
+    if ((e && *e == '0') || !cellPad_host_sdl_lock || !cellPad_host_sdl_unlock) return 0;
+    cellPad_host_sdl_lock();
+    return 1;
+}
+#endif
 
 /* Event-queue push/lookup (runtime/syscalls/sys_event.c). Forward-declared
  * rather than including sys_event.h to avoid pulling PPU context/syscall
@@ -37,14 +64,14 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
  * Backend selection
  * -----------------------------------------------------------------------*/
 
-#if defined(PS3RECOMP_AUDIO_USE_SDL2)
-  #define AUDIO_BACKEND_SDL2    1
+#if defined(PS3RECOMP_AUDIO_USE_SDL) || defined(PS3RECOMP_AUDIO_USE_SDL2)
+  #define AUDIO_BACKEND_SDL     1
   #define AUDIO_BACKEND_WASAPI  0
 #elif defined(_WIN32)
-  #define AUDIO_BACKEND_SDL2    0
+  #define AUDIO_BACKEND_SDL     0
   #define AUDIO_BACKEND_WASAPI  1
 #else
-  #define AUDIO_BACKEND_SDL2    1
+  #define AUDIO_BACKEND_SDL     1
   #define AUDIO_BACKEND_WASAPI  0
 #endif
 
@@ -76,6 +103,8 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
   DEFINE_AUDIO_GUID(ps3r_IID_IMMDeviceEnumerator,  0xA95664D2,0x9614,0x4F35,0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6);
   DEFINE_AUDIO_GUID(ps3r_IID_IAudioClient,         0x1CB9AD4C,0xDBFA,0x4c32,0xB1,0x78,0xC2,0xF5,0x68,0xA7,0x03,0xB2);
   DEFINE_AUDIO_GUID(ps3r_IID_IAudioRenderClient,   0xF294ACFC,0x3146,0x4483,0xA7,0xBF,0xAD,0xDC,0xA7,0xC2,0x60,0xE2);
+  DEFINE_AUDIO_GUID(ps3r_IID_IMMNotificationClient, 0x7991EEC9,0x7E89,0x4D85,0x83,0x90,0x6C,0x70,0x3C,0xEC,0x60,0xC0);
+  DEFINE_AUDIO_GUID(ps3r_IID_IUnknown,             0x00000000,0x0000,0x0000,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
 
   /* Map to the names used in the code */
   #define IID_IMMDeviceEnumerator  ps3r_IID_IMMDeviceEnumerator
@@ -84,8 +113,8 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
   #define IID_IAudioRenderClient   ps3r_IID_IAudioRenderClient
 #endif
 
-#if AUDIO_BACKEND_SDL2
-  #include <SDL2/SDL.h>
+#if AUDIO_BACKEND_SDL
+  #include <SDL3/SDL.h>
 #endif
 
 /* Portable threading */
@@ -159,6 +188,38 @@ static mutex_t       s_audio_mutex;
 /* Output mix buffer (stereo, one block worth) */
 static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
 
+/* (GitHub #206) surround, audio_surround.h. s_out_ch: the channels the open output takes, 2 (everything below as it
+ * always was), 6 or 8; set where the output is opened, used by the mixing thread. s_game_ch: what the game was told its
+ * output carries (cellAudio_game_channels), 2 or 6, for the whole session; with 2 nothing here is ever wide. */
+static int            s_out_ch = 2;
+static volatile int   s_game_ch = 2;
+static float          s_wide[CELL_AUDIO_BLOCK_SAMPLES * 8];   /* the ports' sound, 8 channels in the port's order */
+static float          s_out[CELL_AUDIO_BLOCK_SAMPLES * 8];    /* ... as the output takes it, s_out_ch channels */
+static int            s_real71;                               /* a port sent sound for the side pair */
+
+/* Guest PCM is BIG-ENDIAN float32; the port buffer is a raw vm_base view, so
+ * every sample must be byte-swapped before use. Reading it as a host float
+ * turned the whole mix into denormal noise -- silence after clipping (LBP
+ * had a verified end-to-end pipeline with no audible output). */
+static inline float ld_be_f32(const float* p)
+{
+    u32 v;
+    memcpy(&v, p, 4);
+    v = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+    float f;
+    memcpy(&f, &v, 4);
+    return f;
+}
+
+/* [-1, 1]; a sample that is not a number becomes silence (both comparisons with it are false, so a plain clip would
+ * hand it to the sound device). tests/test_audio_nan.c */
+static inline float audio_clip(float v)
+{
+    return v >= -1.0f ? (v <= 1.0f ? v : 1.0f) : v < -1.0f ? -1.0f : 0.0f;
+}
+
+#include "audio_surround.h"
+
 /* ---------------------------------------------------------------------------
  * Host audio output backend
  * -----------------------------------------------------------------------*/
@@ -222,9 +283,35 @@ void cellAudio_host_set_volume(int pct)
     s_host_gain = audio_volume_gain(v);
 }
 
-#if AUDIO_BACKEND_SDL2
+/* seconds since the first call (the test switch and the once-a-second look at the output) */
+static double audio_seconds(void)
+{
+    static u64 t0;
+#ifdef _WIN32
+    const u64 now = (u64)GetTickCount64();
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    const u64 now = (u64)ts.tv_sec * 1000u + (u64)ts.tv_nsec / 1000000u;
+#endif
+    if (!t0) t0 = now ? now : 1;
+    return (double)(now - t0) / 1000.0;
+}
 
-static SDL_AudioDeviceID s_sdl_audio_dev = 0;
+static void audio_say_layout(int device)
+{
+    fprintf(stderr, "[cellAudio] surround: the game mixes 5.1, the output takes %s (the device says %d channels; PS3_AUDIO_CHANNELS=%s)%c",
+            s_out_ch == 8 ? "7.1" : s_out_ch == 6 ? "5.1" : "stereo (folded)", device,
+            as_choice() == 8 ? "8" : as_choice() == 6 ? "6" : as_choice() == 2 ? "2" : "auto", 10);
+}
+
+static int  audio_backend_init(void);
+static void audio_backend_shutdown(void);
+
+#if AUDIO_BACKEND_SDL
+
+/* SDL3: one audio stream bound to the output device (SDL_OpenAudioDeviceStream); the mixer puts its
+ * blocks into the stream, which plays them (SDL2's SDL_QueueAudio queue, the same way). */
+static SDL_AudioStream* s_sdl_stream = NULL;
 
 /* Case-insensitive strstr (ASCII), for audio_match_device. */
 static const char* audio_find_nocase(const char* hay, const char* needle)
@@ -255,81 +342,154 @@ static int audio_match_device(const char* want, const char* const* names, int n)
     return -1;
 }
 
-/* The SDL output device PS3_AUDIO_DEVICE names, or NULL for the default. */
-static const char* audio_sdl_pick_device(void)
+/* The SDL output device PS3_AUDIO_DEVICE names (its name copied to name_out), or
+ * SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK for the default. */
+static SDL_AudioDeviceID audio_sdl_pick_device(char* name_out, size_t name_cap)
 {
-    static char picked[256];
     const char* want = getenv("PS3_AUDIO_DEVICE");
-    if (!want || !*want) return NULL;
+    if (!want || !*want) return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    int n = 0;
+    SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n);
     const char* names[32];
-    int n = SDL_GetNumAudioDevices(0);
+    if (!ids || n < 0) n = 0;
     if (n > 32) n = 32;
-    for (int i = 0; i < n; i++) names[i] = SDL_GetAudioDeviceName(i, 0);
-    const int k = audio_match_device(want, names, n < 0 ? 0 : n);
+    for (int i = 0; i < n; i++) names[i] = SDL_GetAudioDeviceName(ids[i]);
+    const int k = audio_match_device(want, names, n);
+    SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     if (k < 0) {
         printf("[cellAudio] PS3_AUDIO_DEVICE=%s: no such output, using the default. Outputs:\n", want);
         for (int i = 0; i < n; i++) printf("[cellAudio]   %s\n", names[i] ? names[i] : "?");
-        return NULL;
+    } else {
+        snprintf(name_out, name_cap, "%s", names[k]);
+        id = ids[k];
     }
-    snprintf(picked, sizeof picked, "%s", names[k]);
-    return picked;
+    SDL_free(ids);
+    return id;
 }
 
-static int audio_backend_init(void)
+static char s_sdl_name[256];   /* the device the stream plays on, to see that another one took over */
+
+/* the channels an output says it has (0 = it does not say) */
+static int audio_sdl_channels(SDL_AudioDeviceID dev)
 {
+    SDL_AudioSpec have;
+    memset(&have, 0, sizeof have);
+    if (!SDL_GetAudioDeviceFormat(dev, &have, NULL)) return 0;
+    return have.channels;
+}
+
+static int audio_backend_init_sdl(void)
+{
+    /* One device period = one mixer block (SDL2's want.samples); SDL_AUDIO_DEVICE_SAMPLE_FRAMES in the
+     * environment wins (SDL_SetHint does not override it). */
+    { char frames[16];
+      snprintf(frames, sizeof frames, "%d", (int)CELL_AUDIO_BLOCK_SAMPLES);
+      SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames); }
     if (SDL_WasInit(SDL_INIT_AUDIO) == 0) {
-        if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
             printf("[cellAudio] SDL audio init failed: %s\n", SDL_GetError());
             return -1;
         }
     }
+    printf("[cellAudio] audio driver: %s\n", SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?");
 
-    SDL_AudioSpec want, have;
-    memset(&want, 0, sizeof(want));
-    want.freq     = CELL_AUDIO_SAMPLE_RATE;
-    want.format   = AUDIO_F32SYS;
-    want.channels = 2;
-    want.samples  = CELL_AUDIO_BLOCK_SAMPLES;
-    want.callback = NULL; /* We'll use SDL_QueueAudio */
+    SDL_AudioSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.freq     = CELL_AUDIO_SAMPLE_RATE;
+    spec.format   = SDL_AUDIO_F32;
+    spec.channels = 2;
 
-    const char* dev = audio_sdl_pick_device();
-    s_sdl_audio_dev = SDL_OpenAudioDevice(dev, 0, &want, &have, 0);
-    if (s_sdl_audio_dev == 0 && dev) {
-        printf("[cellAudio] cannot open \"%s\" (%s), using the default output\n", dev, SDL_GetError());
-        dev = NULL;
-        s_sdl_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    char picked[256] = { 0 };
+    SDL_AudioDeviceID dev = audio_sdl_pick_device(picked, sizeof picked);
+    int have_ch = 0;
+    if (s_game_ch > 2) {   /* (GitHub #206) the game mixes 5.1: as many of its channels as this output has */
+        have_ch = as_test_device(audio_seconds(), NULL);
+        if (!have_ch) have_ch = audio_sdl_channels(dev);
+        spec.channels = as_out_for(as_choice(), have_ch);
     }
-    if (s_sdl_audio_dev == 0) {
-        printf("[cellAudio] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+    s_sdl_stream = SDL_OpenAudioDeviceStream(dev, &spec, NULL, NULL);
+    if (!s_sdl_stream && spec.channels > 2) {
+        printf("[cellAudio] the output does not open with %d channels (%s), trying stereo\n", spec.channels, SDL_GetError());
+        spec.channels = 2;
+        s_sdl_stream = SDL_OpenAudioDeviceStream(dev, &spec, NULL, NULL);
+    }
+    if (!s_sdl_stream && dev != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+        printf("[cellAudio] cannot open \"%s\" (%s), using the default output\n", picked, SDL_GetError());
+        picked[0] = 0;
+        s_sdl_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    }
+    if (!s_sdl_stream) {
+        printf("[cellAudio] SDL_OpenAudioDeviceStream failed: %s\n", SDL_GetError());
         return -1;
     }
-    printf("[cellAudio] output: %s\n", dev ? dev : "system default");
+    printf("[cellAudio] output: %s\n", picked[0] ? picked : "system default");
+    s_out_ch = spec.channels;
+    { const char* nm = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(s_sdl_stream));
+      snprintf(s_sdl_name, sizeof s_sdl_name, "%s", nm ? nm : ""); }
+    if (s_game_ch > 2) audio_say_layout(have_ch);
 
-    SDL_PauseAudioDevice(s_sdl_audio_dev, 0); /* Start playback */
+    SDL_ResumeAudioStreamDevice(s_sdl_stream); /* Start playback (a device stream opens paused) */
     return 0;
+}
+
+static int audio_backend_init(void)
+{
+#ifdef __linux__
+    const int locked = audio_sdl_lock();   /* (GitHub #122) not while the pad thread / the pump are in SDL */
+    const int r = audio_backend_init_sdl();
+    if (locked) cellPad_host_sdl_unlock();
+    return r;
+#else
+    return audio_backend_init_sdl();
+#endif
 }
 
 static void audio_backend_shutdown(void)
 {
-    if (s_sdl_audio_dev) {
-        SDL_CloseAudioDevice(s_sdl_audio_dev);
-        s_sdl_audio_dev = 0;
+    if (s_sdl_stream) {
+        SDL_DestroyAudioStream(s_sdl_stream);   /* closes the device it opened */
+        s_sdl_stream = NULL;
     }
 }
 
-static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+static void audio_backend_submit(const float* samples, u32 num_samples)
 {
-    if (s_sdl_audio_dev) {
-        SDL_QueueAudio(s_sdl_audio_dev, stereo_samples,
-                       num_samples * 2 * sizeof(float));
+    if (s_sdl_stream) {
+        SDL_PutAudioStreamData(s_sdl_stream, samples,
+                               (int)(num_samples * (u32)s_out_ch * sizeof(float)));
     }
 }
 
-/* SDL queues without bound: keep about four blocks ahead of the device. */
+/* (GitHub #206) the game mixes 5.1 and another output took over (headphones plugged in; SDL moves the stream there by
+ * itself, still with our 6 or 8 channels): open it again with the channels the new one has. Asked once a second, on the
+ * mixing thread; a stereo session never asks. */
+static void audio_backend_follow(void)
+{
+    if (s_game_ch <= 2) return;
+    static double next;
+    const double t = audio_seconds();
+    int changed = 0;
+    as_test_device(t, &changed);
+    if (!changed) {
+        if (t < next) return;
+        next = t + 1.0;
+        if (s_sdl_stream) {
+            const char* nm = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(s_sdl_stream));
+            if (!nm || !*nm || !strcmp(nm, s_sdl_name)) return;
+        }
+        printf("[cellAudio] the audio output changed: opening it again\n");
+    }
+    audio_backend_shutdown();
+    if (audio_backend_init() != 0) next = t + 5.0;   /* no output just now: later */
+}
+
+/* The stream queues without bound: keep about four blocks ahead of the device. */
 static int audio_backend_room(void)
 {
-    if (!s_sdl_audio_dev) return -1;
-    return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float)) <
+    audio_backend_follow();
+    if (!s_sdl_stream) return -1;
+    const int q = SDL_GetAudioStreamQueued(s_sdl_stream);
+    return (q < 0 ? 0 : q) / (int)((u32)s_out_ch * sizeof(float)) <
            CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
 }
 
@@ -337,13 +497,32 @@ static void audio_backend_wait(void) { SDL_Delay(1); }
 
 static u32 audio_backend_queued_samples(void)
 {
-    if (s_sdl_audio_dev) {
-        return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float));
+    audio_backend_follow();
+    if (s_sdl_stream) {
+        const int q = SDL_GetAudioStreamQueued(s_sdl_stream);
+        return q > 0 ? (u32)q / ((u32)s_out_ch * (u32)sizeof(float)) : 0;
     }
     return 0;
 }
 
-#endif /* AUDIO_BACKEND_SDL2 */
+/* (GitHub #206) the channels of the output the game will play on, before it is opened (audio_probe_thread) */
+static int audio_probe_device(void)
+{
+#ifdef __linux__
+    const int locked = audio_sdl_lock();
+#endif
+    int ch = 0;
+    if (SDL_WasInit(SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        char picked[256] = { 0 };
+        ch = audio_sdl_channels(audio_sdl_pick_device(picked, sizeof picked));
+    }
+#ifdef __linux__
+    if (locked) cellPad_host_sdl_unlock();
+#endif
+    return ch;
+}
+
+#endif /* AUDIO_BACKEND_SDL */
 
 #if AUDIO_BACKEND_WASAPI
 
@@ -351,6 +530,35 @@ static IAudioClient*        s_wasapi_client = NULL;
 static IAudioRenderClient*  s_wasapi_render = NULL;
 static HANDLE               s_wasapi_event  = NULL;
 static UINT32               s_wasapi_buf_frames = 0;
+
+/* (native/frame, 2026-12-10; CENSUS AU2) how full the mixer keeps the device buffer. It used to fill all 60 ms, so
+ * the sound left ~60 ms after the game wrote it. Now: PS3_AUDIO_FILL_MS unset = from the device, 3 of its periods
+ * (GetDevicePeriod, usually 10 ms), at least 30 ms; N = N ms; 0 = to the top as before. Each "output gap" (the
+ * device ran dry) raises it by 10 ms up to the buffer: a PC that needs more gets it after one gap. */
+static UINT32 s_wasapi_fill = 0;   /* frames; 0 = the whole buffer */
+static void wasapi_fill_target(void)
+{
+    s_wasapi_fill = 0;
+    const char* e = getenv("PS3_AUDIO_FILL_MS");
+    double ms = 0.0, period_ms = 0.0;
+    if (e && *e) ms = atof(e);
+    else {
+        REFERENCE_TIME def = 0, mn = 0;
+        if (s_wasapi_client && SUCCEEDED(s_wasapi_client->lpVtbl->GetDevicePeriod(s_wasapi_client, &def, &mn)) && def > 0)
+            period_ms = (double)def / 10000.0;
+        ms = 3.0 * (period_ms > 0.0 ? period_ms : 10.0);
+        if (ms < 30.0) ms = 30.0;
+    }
+    if (ms > 0.0) {
+        const double f = ms * CELL_AUDIO_SAMPLE_RATE / 1000.0;
+        s_wasapi_fill = f >= (double)s_wasapi_buf_frames ? 0u : (UINT32)f;
+    }
+    static int logged;
+    if (logged++ < 3)
+        fprintf(stderr, "[cellAudio] output fill: %s (%.1f ms; device period %.1f ms, buffer %u frames) (PS3_AUDIO_FILL_MS)\n",
+                s_wasapi_fill ? "kept low" : "to the top", s_wasapi_fill ? s_wasapi_fill * 1000.0 / CELL_AUDIO_SAMPLE_RATE :
+                s_wasapi_buf_frames * 1000.0 / CELL_AUDIO_SAMPLE_RATE, period_ms, (unsigned)s_wasapi_buf_frames);
+}
 
 #ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
 #define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
@@ -365,6 +573,130 @@ static int s_wasapi_quiet = 0;
 #define WLOG(...) do { if (!s_wasapi_quiet) printf(__VA_ARGS__); } while (0)
 
 static void audio_backend_shutdown(void);
+
+/* ---- Follow the Windows default output -----------------------------------
+ * A shared-mode stream is opened on one endpoint, and choosing another
+ * default output in Windows does not invalidate it: the game kept playing to
+ * the old device until it was restarted. An IMMNotificationClient registered
+ * on the device enumerator hears the change (OnDefaultDeviceChanged, render
+ * flow, console role -- the role audio_backend_init opens) and only raises a
+ * flag plus the new device's id; the mixing thread sees the flag in
+ * audio_backend_room and reopens on the new default (wasapi_reopen) when it
+ * is not the device already open. The callback runs on a Windows thread and
+ * must not block or call back into the enumerator, so it does nothing else.
+ * PS3_AUDIO_FOLLOW_DEFAULT=0 = keep the device opened at start, as before. */
+static IMMDeviceEnumerator* s_wasapi_notify_enum = NULL;  /* holds the registration */
+static volatile LONG        s_wasapi_default_changed = 0;
+static CRITICAL_SECTION     s_wasapi_id_lock;
+static int                  s_wasapi_id_lock_init = 0;
+static WCHAR                s_wasapi_dev_id[512];      /* endpoint now open ("" = none) */
+static WCHAR                s_wasapi_pending_id[512];  /* newest default reported */
+
+static void wasapi_copy_id(WCHAR* dst, LPCWSTR src)
+{
+    if (!src) { dst[0] = 0; return; }
+    size_t i = 0;
+    for (; src[i] && i < 511; i++) dst[i] = src[i];
+    dst[i] = 0;
+}
+
+static HRESULT STDMETHODCALLTYPE wnc_QueryInterface(IMMNotificationClient* self, REFIID riid, void** out)
+{
+    if (!out) return E_POINTER;
+    if (!memcmp(riid, &ps3r_IID_IUnknown, sizeof(GUID)) ||
+        !memcmp(riid, &ps3r_IID_IMMNotificationClient, sizeof(GUID))) {
+        *out = self;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+/* One static object for the whole run: the count is not needed. */
+static ULONG STDMETHODCALLTYPE wnc_AddRef(IMMNotificationClient* self)  { (void)self; return 1; }
+static ULONG STDMETHODCALLTYPE wnc_Release(IMMNotificationClient* self) { (void)self; return 1; }
+static HRESULT STDMETHODCALLTYPE wnc_OnDeviceStateChanged(IMMNotificationClient* self, LPCWSTR id, DWORD st)
+{ (void)self; (void)id; (void)st; return S_OK; }
+static HRESULT STDMETHODCALLTYPE wnc_OnDeviceAdded(IMMNotificationClient* self, LPCWSTR id)
+{ (void)self; (void)id; return S_OK; }
+static HRESULT STDMETHODCALLTYPE wnc_OnDeviceRemoved(IMMNotificationClient* self, LPCWSTR id)
+{ (void)self; (void)id; return S_OK; }
+static HRESULT STDMETHODCALLTYPE wnc_OnDefaultDeviceChanged(IMMNotificationClient* self, EDataFlow flow,
+                                                            ERole role, LPCWSTR id)
+{
+    (void)self;
+    if (flow != eRender || role != eConsole) return S_OK;
+    EnterCriticalSection(&s_wasapi_id_lock);
+    wasapi_copy_id(s_wasapi_pending_id, id);
+    LeaveCriticalSection(&s_wasapi_id_lock);
+    InterlockedExchange(&s_wasapi_default_changed, 1);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE wnc_OnPropertyValueChanged(IMMNotificationClient* self, LPCWSTR id,
+                                                            const PROPERTYKEY key)
+{ (void)self; (void)id; (void)key; return S_OK; }
+
+static IMMNotificationClientVtbl s_wnc_vtbl = {
+    wnc_QueryInterface, wnc_AddRef, wnc_Release,
+    wnc_OnDeviceStateChanged, wnc_OnDeviceAdded, wnc_OnDeviceRemoved,
+    wnc_OnDefaultDeviceChanged, wnc_OnPropertyValueChanged
+};
+static IMMNotificationClient s_wnc = { &s_wnc_vtbl };
+
+/* Register once, on the enumerator the first open made (kept until Quit). */
+static void wasapi_notify_start(IMMDeviceEnumerator* enumerator)
+{
+    if (s_wasapi_notify_enum) return;
+    { const char* e = getenv("PS3_AUDIO_FOLLOW_DEFAULT"); if (e && e[0] == '0') return; }
+    if (!s_wasapi_id_lock_init) { InitializeCriticalSection(&s_wasapi_id_lock); s_wasapi_id_lock_init = 1; }
+    const HRESULT hr = enumerator->lpVtbl->RegisterEndpointNotificationCallback(enumerator, &s_wnc);
+    if (FAILED(hr)) {
+        fprintf(stderr, "[cellAudio] default-output notifications unavailable (0x%08lX)\n", (unsigned long)hr);
+        return;
+    }
+    enumerator->lpVtbl->AddRef(enumerator);
+    s_wasapi_notify_enum = enumerator;
+}
+
+static void wasapi_notify_stop(void)
+{
+    if (!s_wasapi_notify_enum) return;
+    s_wasapi_notify_enum->lpVtbl->UnregisterEndpointNotificationCallback(s_wasapi_notify_enum, &s_wnc);
+    s_wasapi_notify_enum->lpVtbl->Release(s_wasapi_notify_enum);
+    s_wasapi_notify_enum = NULL;
+    InterlockedExchange(&s_wasapi_default_changed, 0);
+}
+
+/* The channels Windows' own mix for a device has ("Configure speakers" in its sound settings), and which speakers they
+ * are. 0 = it does not say. */
+static int wasapi_mix_channels(IMMDevice* device, DWORD* mask)
+{
+    IAudioClient* c = NULL; WAVEFORMATEX* mix = NULL; int ch = 0;
+    if (FAILED(device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&c)) || !c) return 0;
+    if (SUCCEEDED(c->lpVtbl->GetMixFormat(c, &mix)) && mix) {
+        ch = mix->nChannels;
+        if (mask && mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))
+            *mask = ((const WAVEFORMATEXTENSIBLE*)mix)->dwChannelMask;
+        CoTaskMemFree(mix);
+    }
+    c->lpVtbl->Release(c);
+    return ch;
+}
+
+/* (GitHub #206) the channels of the output the game will play on, before it is opened (audio_probe_thread) */
+static int audio_probe_device(void)
+{
+    const HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator* en = NULL; IMMDevice* device = NULL; int ch = 0;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void**)&en)) && en) {
+        if (SUCCEEDED(en->lpVtbl->GetDefaultAudioEndpoint(en, eRender, eConsole, &device)) && device) {
+            ch = wasapi_mix_channels(device, NULL);
+            device->lpVtbl->Release(device);
+        }
+        en->lpVtbl->Release(en);
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return ch;
+}
 
 /* Open the default output in shared mode for 48 kHz stereo float.
  * Shared mode only takes the device's own mix format unless Windows converts
@@ -392,6 +724,8 @@ static int audio_backend_init(void)
         return -1;
     }
 
+    wasapi_notify_start(enumerator);
+
     IMMDevice* device = NULL;
     hr = enumerator->lpVtbl->GetDefaultAudioEndpoint(enumerator, eRender,
                                                       eConsole, &device);
@@ -400,7 +734,24 @@ static int audio_backend_init(void)
         WLOG("[cellAudio] No default audio output (0x%08lX): no sound until one appears\n", hr);
         return -1;
     }
+    if (s_wasapi_id_lock_init) {
+        LPWSTR id = NULL;
+        if (FAILED(device->lpVtbl->GetId(device, &id))) id = NULL;
+        EnterCriticalSection(&s_wasapi_id_lock);
+        wasapi_copy_id(s_wasapi_dev_id, id);
+        LeaveCriticalSection(&s_wasapi_id_lock);
+        if (id) CoTaskMemFree(id);
+    }
 
+    /* (GitHub #206) stereo, or when the game mixes 5.1 as many channels as this output has (audio_surround.h) */
+    int want_ch = 2, have_ch = 0;
+    DWORD have_mask = 0;
+    if (s_game_ch > 2) {
+        have_ch = as_test_device(audio_seconds(), NULL);
+        if (!have_ch) have_ch = wasapi_mix_channels(device, &have_mask);
+        want_ch = as_out_for(as_choice(), have_ch);
+    }
+open_format:;
     WAVEFORMATEX wfx;
     wfx.wFormatTag      = WAVE_FORMAT_IEEE_FLOAT;
     wfx.nChannels       = 2;
@@ -409,12 +760,32 @@ static int audio_backend_init(void)
     wfx.nBlockAlign     = wfx.nChannels * (wfx.wBitsPerSample / 8);
     wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
     wfx.cbSize          = 0;
+    WAVEFORMATEXTENSIBLE wfw;   /* 6 or 8 channels: the speakers have to be named (the device's own names when it has as many) */
+    const WAVEFORMATEX* fmt = &wfx;
+    if (want_ch > 2) {
+        memset(&wfw, 0, sizeof wfw);
+        wfw.Format = wfx;
+        wfw.Format.wFormatTag      = WAVE_FORMAT_EXTENSIBLE;
+        wfw.Format.nChannels       = (WORD)want_ch;
+        wfw.Format.nBlockAlign     = (WORD)(want_ch * 4);
+        wfw.Format.nAvgBytesPerSec = CELL_AUDIO_SAMPLE_RATE * (DWORD)want_ch * 4u;
+        wfw.Format.cbSize          = (WORD)(sizeof wfw - sizeof wfw.Format);
+        wfw.Samples.wValidBitsPerSample = 32;
+        /* 5.1 with the surround pair behind (0x3F) or at the sides (0x60F), 7.1 (0x63F): our order fits all three. The old
+         * "7.1 wide" (0xFF, two more in front) and anything else: ours, and Windows brings it to the device's */
+        wfw.dwChannelMask = have_ch == want_ch && (have_mask == 0x3Fu || have_mask == 0x60Fu || have_mask == 0x63Fu) ? have_mask :
+                            want_ch == 8 ? 0x63Fu : 0x3Fu;
+        memcpy(&wfw.SubFormat, "\3\0\0\0\0\0\x10\0\x80\0\0\xAA\0\x38\x9B\x71", 16);   /* IEEE float */
+        fmt = &wfw.Format;
+    }
 
     /* Event-driven, 60 ms by default (PS3_AUDIO_BUF_MS). The old 20 ms ran
      * dry whenever the mixing thread lost the CPU for a moment -- with every
      * core busy running SPU/PPU code that was often, and each time is an
      * audible stutter (Bink cutscenes most of all). Upstream #514, measured on
      * inFAMOUS 2 on Windows: 0 device underruns. */
+    /* (native/frame, 2026-12-10) the buffer stays 60 ms as the safety room, but the mixer no longer fills it to the
+     * top: see wasapi_fill_target. */
     REFERENCE_TIME buf_duration = 600000; /* 60 ms in 100 ns units */
     { const char* e = getenv("PS3_AUDIO_BUF_MS"); const int ms = e ? atoi(e) : 0;
       if (ms >= 10 && ms <= 500) buf_duration = (REFERENCE_TIME)ms * 10000; }
@@ -439,17 +810,24 @@ static int audio_backend_init(void)
         if (t == 0) {
             WAVEFORMATEX* mix = NULL;
             if (SUCCEEDED(s_wasapi_client->lpVtbl->GetMixFormat(s_wasapi_client, &mix)) && mix) {
-                WLOG("[cellAudio] output device: %lu Hz, %u channel(s), %u-bit (the game mixes 48000 Hz stereo)\n",
-                     (unsigned long)mix->nSamplesPerSec, (unsigned)mix->nChannels, (unsigned)mix->wBitsPerSample);
+                WLOG("[cellAudio] output device: %lu Hz, %u channel(s), %u-bit (the game mixes 48000 Hz %s)\n",
+                     (unsigned long)mix->nSamplesPerSec, (unsigned)mix->nChannels, (unsigned)mix->wBitsPerSample,
+                     s_game_ch > 2 ? "5.1" : "stereo");
                 CoTaskMemFree(mix);
             }
         }
         hr = s_wasapi_client->lpVtbl->Initialize(s_wasapi_client, AUDCLNT_SHAREMODE_SHARED,
-                                                 tries[t], buf_duration, 0, &wfx, NULL);
+                                                 tries[t], buf_duration, 0, fmt, NULL);
         if (SUCCEEDED(hr)) { flags = tries[t]; break; }
         WLOG("[cellAudio] WASAPI Initialize (flags 0x%08lX) failed: 0x%08lX\n",
              (unsigned long)tries[t], (unsigned long)hr);
     }
+    if ((FAILED(hr) || !s_wasapi_client) && want_ch > 2) {   /* no surround on this one: the fold, never silence */
+        fprintf(stderr, "[cellAudio] the output does not open with %d channels (0x%08lX), trying stereo%c", want_ch, (unsigned long)hr, 10);
+        want_ch = 2;
+        goto open_format;
+    }
+    s_out_ch = want_ch;
     device->lpVtbl->Release(device);
     if (FAILED(hr) || !s_wasapi_client) {
         WLOG("[cellAudio] no audio output could be opened (0x%08lX)\n", (unsigned long)hr);
@@ -464,6 +842,7 @@ static int audio_backend_init(void)
     }
 
     s_wasapi_client->lpVtbl->GetBufferSize(s_wasapi_client, &s_wasapi_buf_frames);
+    wasapi_fill_target();
 
     hr = s_wasapi_client->lpVtbl->GetService(
         s_wasapi_client, &IID_IAudioRenderClient, (void**)&s_wasapi_render);
@@ -480,14 +859,15 @@ static int audio_backend_init(void)
         audio_backend_shutdown();
         return -1;
     }
+    if (s_game_ch > 2) audio_say_layout(have_ch);
     WLOG("[cellAudio] output: default device, %s, %s, %u-frame buffer\n",
          (flags & AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM) ? "converted by Windows" : "48000 Hz stereo as is",
          s_wasapi_event ? "event-driven" : "polled", (unsigned)s_wasapi_buf_frames);
     return 0;
 }
 
-/* The device went away (AUDCLNT_E_DEVICE_INVALIDATED: the default output
- * changed, headphones or an HDMI screen unplugged, sleep) or never opened:
+/* The device went away (AUDCLNT_E_DEVICE_INVALIDATED: headphones or an HDMI
+ * screen unplugged, sleep) or never opened:
  * open the default output again, after 1, 2, 4 ... at most 30 s. Before, the
  * game stayed silent until it was restarted. Mixing thread only (the one
  * caller of audio_backend_room); init/shutdown otherwise run before it starts
@@ -531,7 +911,7 @@ static void audio_backend_shutdown(void)
     }
 }
 
-static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+static void audio_backend_submit(const float* samples, u32 num_samples)
 {
     if (!s_wasapi_render) return;
 
@@ -548,14 +928,37 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
     BYTE* buf = NULL;
     HRESULT hr = s_wasapi_render->lpVtbl->GetBuffer(s_wasapi_render, num_samples, &buf);
     if (SUCCEEDED(hr) && buf) {
-        memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
+        memcpy(buf, samples, num_samples * (UINT32)s_out_ch * sizeof(float));
         s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples, 0);
     }
+}
+
+/* Windows has a new default output (wasapi_notify_start): move to it now,
+ * not after the reopen back-off, unless it is the device already open (the
+ * same id is reported again, e.g. when only its multimedia role moved). */
+static void wasapi_follow_default(void)
+{
+    if (!InterlockedExchange(&s_wasapi_default_changed, 0)) return;
+    EnterCriticalSection(&s_wasapi_id_lock);
+    const int same = s_wasapi_client && s_wasapi_pending_id[0] &&
+                     wcscmp(s_wasapi_pending_id, s_wasapi_dev_id) == 0;
+    LeaveCriticalSection(&s_wasapi_id_lock);
+    if (same) return;
+    fprintf(stderr, "[cellAudio] Windows default output changed: switching to it\n");
+    s_wasapi_reopens = 0;
+    s_wasapi_retry_at = 0;
+    wasapi_reopen();
 }
 
 /* Frames the device can take right now; -1 with no device open. */
 static int audio_backend_room(void)
 {
+    if (s_wasapi_default_changed) wasapi_follow_default();
+    if (s_game_ch > 2) {   /* PS3_AUDIO_TEST_DEVICE: "another output" */
+        int changed = 0;
+        as_test_device(audio_seconds(), &changed);
+        if (changed) { s_wasapi_reopens = 0; s_wasapi_retry_at = 0; wasapi_reopen(); }
+    }
     if (!s_wasapi_client) { wasapi_reopen(); if (!s_wasapi_client) return -1; }
     UINT32 padding = 0;
     const HRESULT hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
@@ -585,18 +988,24 @@ static void audio_backend_wait(void)
  * Mixing
  * -----------------------------------------------------------------------*/
 
-/* Guest PCM is BIG-ENDIAN float32; the port buffer is a raw vm_base view, so
- * every sample must be byte-swapped before use. Reading it as a host float
- * turned the whole mix into denormal noise -- silence after clipping (LBP
- * had a verified end-to-end pipeline with no audible output). */
-static inline float ld_be_f32(const float* p)
+/* (GitHub #206) audio_submit_mix for an output with 6 or 8 speakers. AUDIO_WAV stays what it was, the stereo mix. */
+static FILE* audio_wav_file(void)
 {
-    u32 v;
-    memcpy(&v, p, 4);
-    v = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
-    float f;
-    memcpy(&f, &v, 4);
+    static FILE* f = (FILE*)-1;
+    if (f == (FILE*)-1) { const char* e = getenv("AUDIO_WAV"); f = e ? fopen(e, "wb") : NULL; }
     return f;
+}
+static void audio_submit_wide(void)
+{
+    const u32 n = CELL_AUDIO_BLOCK_SAMPLES * (u32)s_out_ch;
+    FILE* wf = audio_wav_file();
+    if (wf) { fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, wf); fflush(wf); }
+    { static int mute = -1; if (mute < 0) mute = getenv("PS3_AUDIO_MUTE") ? 1 : 0;
+      if (mute) memset(s_out, 0, sizeof(s_out)); }
+    { const float gain = cellAudio_host_gain();
+      if (gain != 1.0f) for (u32 i = 0; i < n; i++) s_out[i] *= gain; }
+    as_dump(s_out, CELL_AUDIO_BLOCK_SAMPLES, s_out_ch);
+    audio_backend_submit(s_out, CELL_AUDIO_BLOCK_SAMPLES);
 }
 
 /* Mix one block from all active ports into s_mix_buffer (stereo float) */
@@ -615,20 +1024,23 @@ static inline float ld_be_f32(const float* p)
  *                     mix, so it covers them all. */
 static void audio_submit_mix(void)
 {
-    { static FILE* _wf = (FILE*)-1;
-      if (_wf == (FILE*)-1) { const char* e = getenv("AUDIO_WAV"); _wf = e ? fopen(e, "wb") : NULL; }
+    if (s_out_ch > 2) { audio_submit_wide(); return; }
+    { FILE* _wf = audio_wav_file();
       if (_wf) { fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, _wf); fflush(_wf); } }
     { static int mute = -1; if (mute < 0) mute = getenv("PS3_AUDIO_MUTE") ? 1 : 0;
       if (mute) memset(s_mix_buffer, 0, sizeof(s_mix_buffer)); }
     { float gain = cellAudio_host_gain();
       if (gain != 1.0f)
           for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) s_mix_buffer[i] *= gain; }
+    as_dump(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES, 2);
     audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
 }
 
 static void audio_mix_one_block(void)
 {
+    const int wide = s_out_ch > 2;   /* (GitHub #206) s_out as well; s_mix_buffer is then its stereo fold (films, the debug taps) */
     memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
+    if (wide) memset(s_wide, 0, sizeof(s_wide));
 
     mutex_lock(&s_audio_mutex);
 
@@ -694,20 +1106,23 @@ static void audio_mix_one_block(void)
                 left = right = ld_be_f32(&src[s]) * level;
             }
 
-            /* If 7.1, mix center and other channels into stereo */
+            /* An 8-channel port on two speakers (headphones plugged in while the game mixes 5.1): the game's own
+             * table for two speakers (its movies, 0x747C10 + 0x100); a side pair counts like the rear one */
             if (nch == 8) {
-                float center = ld_be_f32(&src[s * 8 + 2]) * level * 0.707f;
-                float lfe    = ld_be_f32(&src[s * 8 + 3]) * level * 0.5f;
-                float rl     = ld_be_f32(&src[s * 8 + 4]) * level * 0.5f;
-                float rr     = ld_be_f32(&src[s * 8 + 5]) * level * 0.5f;
-                float sl     = ld_be_f32(&src[s * 8 + 6]) * level * 0.3f;
-                float sr     = ld_be_f32(&src[s * 8 + 7]) * level * 0.3f;
-                left  += center + lfe + rl + sl;
-                right += center + lfe + rr + sr;
+                const float both = ld_be_f32(&src[s * 8 + 2]) * level * 0.70710678f + ld_be_f32(&src[s * 8 + 3]) * level * 0.31622777f;
+                const float bl   = (ld_be_f32(&src[s * 8 + 4]) + ld_be_f32(&src[s * 8 + 6])) * level;
+                const float br   = (ld_be_f32(&src[s * 8 + 5]) + ld_be_f32(&src[s * 8 + 7])) * level;
+                left  += both + bl * 0.8660254f + br * 0.5f;
+                right += both + br * 0.8660254f + bl * 0.5f;
             }
 
             s_mix_buffer[s * 2 + 0] += left;
             s_mix_buffer[s * 2 + 1] += right;
+        }
+
+        if (wide && as_add_port(s_wide, src, nch, CELL_AUDIO_BLOCK_SAMPLES, level) && !s_real71) {
+            s_real71 = 1;
+            fprintf(stderr, "[cellAudio] surround: port %d sends 7.1%c", p, 10);
         }
 
         /* Firmware clears a ring-buffer block after consuming it. Besides
@@ -725,10 +1140,24 @@ static void audio_mix_one_block(void)
 
     mutex_unlock(&s_audio_mutex);
 
+    static float s_own[CELL_AUDIO_BLOCK_SAMPLES * 2];
+    float* const own = wide ? s_own : s_mix_buffer;    /* our own sounds are stereo: the front pair of a surround output */
+    if (wide) memset(s_own, 0, sizeof(s_own));
+    pc_guns_sound_mix(own, CELL_AUDIO_BLOCK_SAMPLES);   /* (guns) PS3_PC_GUNS: Cole's guns, pc_guns_sound.c */
+    pc_fp_air_mix(own, CELL_AUDIO_BLOCK_SAMPLES);       /* (first person) the air at his ears, pc_fp_air.c */
+    if (wide) {
+        for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++)
+            for (u32 c = 0; c < 2; c++) { s_mix_buffer[s * 2 + c] += own[s * 2 + c]; s_wide[s * 8 + c] += own[s * 2 + c]; }
+        as_layout(s_out, s_wide, CELL_AUDIO_BLOCK_SAMPLES, s_out_ch, s_real71);
+    }
+
     /* Clip to [-1.0, 1.0] */
-    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
-        if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
-        if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
+    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) s_mix_buffer[i] = audio_clip(s_mix_buffer[i]);
+
+    {   /* PS3_PC_FILM_SOUND=<file> (a film, rsx_vulkan_backend.c vk_film_record): every block with the pictures' clock, u64 ms, then the samples */
+        static FILE* film; static int asked; extern unsigned long long ps3_ms_now(void);
+        if (!asked) { const char* e = getenv("PS3_PC_FILM_SOUND"); asked = 1; if (e && *e) { film = fopen(e, "wb"); if (film) setvbuf(film, NULL, _IOFBF, 1u << 20); } }
+        if (film) { const unsigned long long ms = ps3_ms_now(); fwrite(&ms, 8, 1, film); fwrite(s_mix_buffer, sizeof(float) * 2u, CELL_AUDIO_BLOCK_SAMPLES, film); }
     }
 }
 
@@ -781,6 +1210,28 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
     while (s_mix_thread_running) {
         const int room = audio_backend_room();
         if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
+#if AUDIO_BACKEND_WASAPI
+        /* (native/frame) kept to the fill target, not the top (wasapi_fill_target) */
+        if (room >= 0 && s_wasapi_fill && s_wasapi_buf_frames >= (UINT32)room &&
+            s_wasapi_buf_frames - (UINT32)room >= s_wasapi_fill) { audio_backend_wait(); continue; }
+        /* (night 2026-12-01) the device found nothing to play: an audible gap the
+         * recorded mix (AUDIO_WAV) cannot show. One line a second at most, with
+         * the count since the last one (the test suite's ear reads it). */
+        if (room >= 0 && s_wasapi_buf_frames && (UINT32)room >= s_wasapi_buf_frames && blocks > 400) {
+            static ULONGLONG last_ms; static unsigned n_gap;
+            n_gap++;
+            const ULONGLONG now_ms = GetTickCount64();
+            if (now_ms - last_ms >= 1000) {
+                fprintf(stderr, "[cellAudio] output gap: the device ran dry (%u time(s) since the last line)%c", n_gap, 10);
+                n_gap = 0; last_ms = now_ms;
+                if (s_wasapi_fill) {   /* (native/frame) more room from now on */
+                    s_wasapi_fill += CELL_AUDIO_SAMPLE_RATE / 100;
+                    if (s_wasapi_fill >= s_wasapi_buf_frames) s_wasapi_fill = 0;
+                    fprintf(stderr, "[cellAudio] output fill raised to %s%c", s_wasapi_fill ? "+10 ms" : "the whole buffer", 10);
+                }
+            }
+        }
+#endif
         if (room < 0) {
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
             const long long due = q0.QuadPart +
@@ -910,6 +1361,58 @@ static void audio_stop_mix_thread(void)
 }
 
 /* ---------------------------------------------------------------------------
+ * (GitHub #206) How many channels does the output carry? The game's question, before it opens anything
+ * -----------------------------------------------------------------------*/
+
+static volatile int s_probe;       /* 0 not asked yet, 1 looking, 2 found */
+static volatile int s_probe_ch;    /* the output's channels */
+#ifdef _WIN32
+static unsigned __stdcall audio_probe_thread(void* arg)
+#else
+static void* audio_probe_thread(void* arg)
+#endif
+{
+    (void)arg;
+    s_probe_ch = audio_probe_device();
+    __atomic_store_n(&s_probe, 2, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* 2 or 6; 0 = not known yet, ask again (cellAudioOutGetState then answers "preparing", for which the game has its own
+ * wait of 5 ms, 0x5C5B00: nothing of ours blocks its thread). The first answer counts for the whole session, because the
+ * game asks only once. An output that does not answer within 2 s counts as stereo. */
+int cellAudio_game_channels(void)
+{
+    static int answer; static double asked_at;
+    if (answer) return answer;
+    int ch = as_choice() ? as_choice() : as_test_device(audio_seconds(), NULL);
+    if (!ch) {
+        int st = __atomic_load_n(&s_probe, __ATOMIC_ACQUIRE);
+        if (st == 0) {
+            asked_at = audio_seconds();
+            __atomic_store_n(&s_probe, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+            HANDLE t = (HANDLE)_beginthreadex(NULL, 0, audio_probe_thread, NULL, 0, NULL);
+            if (t) { CloseHandle(t); return 0; }
+#else
+            pthread_t t;
+            if (pthread_create(&t, NULL, audio_probe_thread, NULL) == 0) { pthread_detach(t); return 0; }
+#endif
+            ch = 2;   /* no thread: stereo */
+        } else if (st == 1) {
+            if (audio_seconds() - asked_at < 2.0) return 0;
+            fprintf(stderr, "[cellAudio] the audio output does not say how many channels it has: stereo%c", 10);
+            ch = 2;
+        } else ch = s_probe_ch;
+    }
+    answer = as_out_for(as_choice(), ch) > 2 ? 6 : 2;
+    s_game_ch = answer;
+    fprintf(stderr, "[cellAudio] the output has %d channel(s) (PS3_AUDIO_CHANNELS=%s): the game mixes %s%c", ch,
+            as_choice() ? getenv("PS3_AUDIO_CHANNELS") : "auto", answer > 2 ? "5.1 surround" : "stereo", 10);
+    return answer;
+}
+
+/* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
 
@@ -964,6 +1467,9 @@ s32 cellAudioQuit(void)
 
     audio_stop_mix_thread();
     audio_backend_shutdown();
+#if AUDIO_BACKEND_WASAPI
+    wasapi_notify_stop();
+#endif
 
     /* Port buffers live in the guest vm_base arena (bump-allocated, not host
      * malloc) -- just drop the references; never free() them. */

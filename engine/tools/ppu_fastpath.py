@@ -38,6 +38,16 @@ computes -- only the order and number of tests change.
                     keeps the page-map test and its re-check; one the map does not clear calls
                     ppu_lean_st<N> (the careful path, out of line). The runtime's guard pages and
                     live gcm ref word replace the tests (runtime/ppu/ppu_loader.cpp, see _LEAN_NOTE).
+  PPU_ST_CMPB=1     (cg1, 2026-11-20; needs PPU_ST_PMAP) the page-map test (and re-check) of a store
+                    as one `cmpb $1, (map, page)` instead of a load, a compare and the branch: two
+                    instructions less per store, the same byte read at the same point (see _ST_CMPB).
+  PPU_ST_RUNS=1     (cg1, 2026-11-20; needs PPU_ST_PMAP and PPU_MOVBE) three or more stores off one
+                    register in straight-line code (a prologue's register saves, a structure's
+                    fields) take one page test and one re-check for the run instead of one each;
+                    the stretch is emitted twice, the careful copy for a run whose pages are not
+                    fast (see store_runs). PPU_ST_RUN_MIN=<n>: the shortest run (default 3);
+                    PPU_ST_RUNS_VERIFY=1: the check lift (each grouped store compares its own
+                    address with the run's and its page with the map: ppu_run_bad reports).
   PPU_DRAIN_NONE=1  (track A; needs PPU_XTAIL) no trampoline drain after any call: no function of an
                     XTAIL lift returns with the trampoline set, and the runtime drains what an
                     import (ps3_hle_call) or an indirect call leaves before it returns.
@@ -89,7 +99,7 @@ static inline double ppu_fmadd_core(double a, double c, double b, int neg_b, int
     if (a != a) return ppu_fp_quiet(a);
     if (b != b) return ppu_fp_quiet(b);
     if (c != c) return ppu_fp_quiet(c);
-    double r = fma(a, c, neg_b ? -b : b);
+    double r = ppu_fma3(a, c, neg_b ? -b : b);
     if (r != r) return ppu_fp_default_qnan();
     return neg_res ? -r : r;
 }
@@ -104,7 +114,7 @@ static inline double ppu_fma_nan3(double a, double c, double b)
 }
 static inline double ppu_fmadd_core(double a, double c, double b, int neg_b, int neg_res)
 {
-    double r = fma(a, c, neg_b ? -b : b);
+    double r = ppu_fma3(a, c, neg_b ? -b : b);
     if (__builtin_expect(r != r, 0)) return ppu_fma_nan3(a, c, b);
     return neg_res ? -r : r;
 }
@@ -303,6 +313,322 @@ _TAKE_LEAN = """static inline ppu_mm ppu_mm_take(void)
 """
 
 
+# PPU_ST_CMPB=1 (agent cg1, 2026-11-20; needs PPU_ST_PMAP): the page-map test of a store (and of its
+# re-check) as ONE instruction, `cmpb $1, (map, page)` + the branch, instead of a byte load, a compare
+# and the branch. Clang does not fold an atomic (or volatile) load into a compare, so each of the
+# ~400,000 store sites of the lift carried two extra instructions (and ~4 bytes); on the main thread
+# the page-map tests are ~11 % of the lifted code's instructions. The asm reads the same byte at the
+# same point as the relaxed atomic load did (an asm goto is volatile: never merged, hoisted or
+# dropped; the "m" operand orders it like a load of the map against the store and the signal fence
+# around it), so the store protocol is unchanged. Other targets / compilers: the old form.
+_ST_CMPB = r"""
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+/* PPU_ST_CMPB (cg1): the page byte compared in memory, one instruction (see ppu_fastpath.py) */
+static inline __attribute__((always_inline)) int vm_pm_fast(uint32_t ea)
+{
+    __asm__ goto("cmpb $1, (%0,%q1)\n\tjne %l[no]" : : "r"(g_ppu_st_pmap), "r"((uint64_t)(ea >> 12)),
+                 "m"(*(const unsigned char (*)[1u << 20])g_ppu_st_pmap) : "cc" : no);
+    return 1;
+no:
+    return 0;
+}
+#else
+static inline int vm_pm_fast(uint32_t ea)
+{
+    return __atomic_load_n(&g_ppu_st_pmap[ea >> 12], __ATOMIC_RELAXED) == 1u;
+}
+#endif
+"""
+
+
+# --- PPU_ST_RUNS (agent cg1, 2026-11-20) ------------------------------------------------------------
+# One page test for a run of stores off one register. Where three or more lifted stores off one guest
+# register (r1 in a prologue's register saves, a structure's fields) follow one another in straight-line
+# code -- no label, branch, call or return between them, the register unchanged or moved by constants --
+# the stretch of lines from the first to the last is emitted twice:
+#     { const uint32_t _sre = (uint32_t)(rB + lo); uint8_t* const _srp = _mm.vb + _sre;
+#       if (both end pages of [_sre, _sre + span) are fast pages) { the lines, each run store a plain
+#           byte-swapped store at _srp + offset; then the fence and ONE re-check of the two pages: if
+#           either went slow meanwhile, ppu_store_pm_recheck() for every store of the run, in order }
+#       else { the lines as they were } }
+# span <= 4096, so the two end pages are all the pages the run touches; a fast page (map byte 1) is in the
+# inline range, so no address wraps. The protocol is the per-store one stretched over the run: every store
+# of the run follows the page test and precedes the re-check, and a map byte only ever changes from 1 to
+# "careful" (a line's first reservation), so a store either ran before the reserver's process barrier
+# (visible to its snapshot) or the re-check after it sees the page's bit and the line's own bit decides
+# (ppu_store_pm_recheck, as before). As with the per-store form, a store that raced a page's first
+# reservation may break that reservation needlessly (allowed: a reservation may always be lost); the
+# window is the run's length instead of one store's. The careful copy runs whenever a page of the run is
+# not fast at its start. PPU_ST_RUN_MIN=<n>: the shortest run (default 3).
+import os as _os
+import re as _re
+
+_SR_MACROS = r"""
+/* PPU_ST_RUNS (cg1): one page test for a run of stores off one register (see ppu_fastpath.py) */
+#define PPU_SRUN_OK(e, span) (vm_pm_fast(e) && vm_pm_fast((uint32_t)((e) + (span) - 1u)))
+#define PPU_SRW8(p, o, v)  (*(volatile uint8_t*)((p) + (o)) = (uint8_t)(v))
+#define PPU_SRW16(p, o, v) (*(volatile ppu_u16u*)((p) + (o)) = __builtin_bswap16((uint16_t)(v)))
+#define PPU_SRW32(p, o, v) (*(volatile ppu_u32u*)((p) + (o)) = __builtin_bswap32((uint32_t)(v)))
+#define PPU_SRW64(p, o, v) (*(volatile ppu_u64u*)((p) + (o)) = __builtin_bswap64((uint64_t)(v)))
+#define PPU_SRC(e, o, n) ppu_store_pm_recheck((uint32_t)((e) + (o)), (n));
+#ifdef PPU_ST_RUNS_VERIFY   /* the check lift: each grouped store's own address against the run's */
+#ifdef __cplusplus
+extern "C"
+#endif
+void ppu_run_bad(uint32_t ea, uint32_t n);
+#define PPU_SRV(e, o, a, n) do { if ((uint32_t)(a) != (uint32_t)((e) + (o)) || !vm_pm_fast((uint32_t)(a))) \
+    ppu_run_bad((uint32_t)(a), (n)); } while (0)
+#else
+#define PPU_SRV(e, o, a, n) ((void)0)
+#endif
+#define PPU_SRUN_END(e, span, RC) do { __atomic_signal_fence(__ATOMIC_SEQ_CST); \
+    if (__builtin_expect(!PPU_SRUN_OK(e, span), 0)) { RC } } while (0)
+"""
+
+_SR_KW = _re.compile(r"\b(if|else|goto|return|switch|case|default|for|while|do|break|continue)\b")
+# calls that leave the straight line or touch reservations / ordering: never inside a run
+_SR_BAD = _re.compile(r"\b(\w*func_[0-9A-Fa-f]+|ps3_\w+|lv2_\w+|ppu_icall\w*|DRAIN_TRAMPOLINE|PPU_TAIL\w*|"
+                      r"g_trampoline_fn|ppu_hle\w*|\w*(?:lwarx|ldarx|stwcx|stdcx|resv|reserve)\w*|ppu_hook\w*|"
+                      r"ppu_native\w*|g_ppu_patch\w*|PPU_FENCE|\w*thread_fence|\w*sync\w*|\w*eieio\w*|"
+                      r"setjmp|longjmp|abort|exit)\b")
+_SR_DECL0 = _re.compile(r"^(const\s+)?(u?int(8|16|32|64)_t|double|float|ppu_vr|__m128\w*|__m256\w*|auto|"
+                        r"PPU_RUN_VARS)\b")
+_SR_STORE = _re.compile(r"^vm_write(8|16|32|64)\(")
+_SR_BASE = _re.compile(r"^(r\d+)(?:\s*\+\s*(-?0x[0-9A-Fa-f]+|-?\d+))?$")
+_SR_ADJ = _re.compile(r"^(r\d+)\s*(\+=|-=)\s*\(?(?:\(int64_t\))?\(?(-?0x[0-9A-Fa-f]+|-?\d+)\)?\)?$")
+_SR_GSET = _re.compile(r"(?<![\w>.\]])(r\d+)\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)|(?:\+\+|--)\s*(r\d+)\b|\b(r\d+)\s*(?:\+\+|--)|&\s*(r\d+)\b")
+
+
+_SR_TOK = _re.compile(r"""[(){};"']|/\*""")
+
+
+def _sr_split(line):
+    """The top-level statements of one line, or None for something this pass does not take apart."""
+    out, cur, at, skip, dp, db = [], "", 0, 0, 0, 0     # line[at:] is not in cur yet
+    for m in _SR_TOK.finditer(line):
+        i = m.start()
+        if i < skip: continue           # inside a comment
+        ch = line[i]
+        if ch == '/':
+            j = line.find('*/', i + 2)
+            if j < 0: return None
+            cur += line[at:i]
+            at = skip = j + 2
+        elif ch == '(': dp += 1
+        elif ch == ')':
+            dp -= 1
+            if dp < 0: return None
+        elif ch == '{': db += 1
+        elif ch == ';':
+            if dp == 0 and db == 0:
+                out.append((cur + line[at:i + 1]).strip()); cur, at = "", i + 1
+        elif ch == '}':
+            db -= 1
+            if db < 0: return None
+            if db == 0 and dp == 0:
+                out.append((cur + line[at:i + 1]).strip()); cur, at = "", i + 1
+        else: return None               # a string or character
+    if dp or db: return None
+    if (cur + line[at:]).strip(): return None              # a label, or text this pass does not know
+    return [s for s in out if s and s != ';']
+
+
+def _sr_args(s, i):
+    """(args, end): the top-level comma-separated arguments of the call whose '(' is at s[i]."""
+    dp, cur, args = 0, [], []
+    for j in range(i, len(s)):
+        ch = s[j]
+        if ch == '(':
+            dp += 1
+            if dp == 1: continue
+        elif ch == ')':
+            dp -= 1
+            if dp == 0:
+                args.append(''.join(cur).strip()); return args, j
+        elif ch == ',' and dp == 1:
+            args.append(''.join(cur).strip()); cur = []; continue
+        cur.append(ch)
+    return None, -1
+
+
+def _sr_gsets(t):
+    """The GPR locals a statement may assign (or take the address of)."""
+    out = set()
+    for m in _SR_GSET.finditer(t):
+        out.add(m.group(1) or m.group(2) or m.group(3) or m.group(4))
+    return out
+
+
+def _sr_stmt(st, depth=0):
+    """('store', width, base, off, value) | ('adj', reg, delta) | ('set', regs) | None (a barrier)."""
+    t = st.strip()
+    if t.endswith(';'): t = t[:-1].strip()
+    if not t or t == '/* nop */': return ('set', set())
+    if _SR_KW.search(t) or _SR_BAD.search(t): return None
+    if t.startswith('{') and t.endswith('}'):
+        inner = _sr_split(t[1:-1])
+        if inner is None: return None
+        regs = set()
+        for x in inner:
+            k = _sr_stmt(x, depth + 1)
+            if k is None: return None
+            if k[0] == 'set': regs |= k[1]
+            elif k[0] == 'adj': regs.add(k[1])
+        return ('set', regs | _sr_gsets(t))
+    if _SR_DECL0.match(t):
+        return ('set', _sr_gsets(t)) if depth else None     # a declaration: only inside a block
+    m = _SR_STORE.match(t)
+    if m and depth == 0:
+        args, end = _sr_args(t, t.index('('))
+        if args is not None and len(args) == 2 and not t[end + 1:].strip():
+            b = _SR_BASE.match(args[0])
+            if b and not _sr_gsets(t):
+                return ('store', int(m.group(1)), b.group(1), int(b.group(2) or '0', 0), args[1])
+    m = _SR_ADJ.match(t)
+    if m:
+        return ('adj', m.group(1), int(m.group(3), 0) * (1 if m.group(2) == '+=' else -1))
+    return ('set', _sr_gsets(t))
+
+
+_SR_VERIFY = _os.environ.get("PPU_ST_RUNS_VERIFY", "0") not in ("0", "")
+_SR_LINES: dict = {}          # line -> _sr_line's answer (many lines repeat; emptied when it gets large)
+_SR_WALL = _re.compile(r"\s*(?:if \(|loc_[0-9A-Fa-f]+:|goto |return;|\{ PPU_TAIL\()")
+
+
+def _sr_line(line):
+    """(statements, their _sr_stmt) of a line a run may go over, None for a barrier."""
+    r = _SR_LINES.get(line, 0)
+    if r == 0:
+        if len(_SR_LINES) > 200_000: _SR_LINES.clear()
+        r, sts = None, _sr_split(line)
+        if sts is not None:
+            ks = []
+            for s in sts:
+                k = _sr_stmt(s)
+                if k is None: break
+                ks.append(k)
+            else:
+                r = (sts, ks)
+        _SR_LINES[line] = r
+    return r
+
+
+def store_runs(lines, stats=None):
+    """A chunk's function lines with PPU_ST_RUNS applied."""
+    run_min = int(_os.environ.get("PPU_ST_RUN_MIN", "3"))
+    out = []
+    i, n = 0, len(lines)
+    clear = 0                          # up to here the stores were counted
+    in_fn = False
+    while i < n:
+        ln = lines[i]
+        if not in_fn:
+            out.append(ln)
+            if ln.startswith("void ") and ln.rstrip().endswith("{") and "(ppu_context* ctx)" in ln:
+                in_fn = True
+            i += 1; continue
+        if ln.startswith("}"):
+            in_fn = False; out.append(ln); i += 1; continue
+        # Most stretches have no run: with fewer than run_min stores up to a line that is a barrier
+        # by its first word (or the function's end), nothing there is taken apart.
+        if i >= clear:
+            clear = i; stores = 0
+            while clear < n:
+                ln2 = lines[clear]
+                if ln2.startswith("}") or _SR_WALL.match(ln2): break
+                if "vm_write" in ln2: stores += ln2.count("vm_write")
+                clear += 1
+            if stores < run_min:
+                if clear < n and not lines[clear].startswith("}"): clear += 1      # the barrier itself
+                out.extend(lines[i:clear]); i = clear; continue
+            clear = max(clear, i + 1)
+        # scan a stretch of whitelisted lines from i
+        info = []
+        j = i
+        while j < n and not lines[j].startswith("}"):
+            r = _sr_line(lines[j])
+            if r is None: break
+            info.append(r[1]); j += 1
+        if not info:
+            out.append(ln); i += 1; continue
+        # runs inside lines[i:j]: per base register, members with offsets relative to the base's value at the
+        # start of the run's first line
+        runs = []                      # (first line, last line, base, [(line, stmt index, width, rel off)])
+        open_ = {}                     # base -> dict(first, members, delta, line_delta_ok)
+        def close(b):
+            r = open_.pop(b, None)
+            if r and len(r['m']) >= run_min:
+                lo = min(o for _l, _s, w, o in r['m']); hi = max(o + w // 8 for _l, _s, w, o in r['m'])
+                if hi - lo <= 4096:
+                    runs.append((r['first'], r['m'][-1][0], b, r['m'], lo, hi))
+        for li, ks in enumerate(info):
+            for si, k in enumerate(ks):
+                if k[0] == 'store':
+                    _, w, b, off, _v = k
+                    r = open_.get(b)
+                    if r is None:
+                        # start: only where nothing earlier on this line moves b
+                        if any((kk[0] == 'set' and b in kk[1]) or (kk[0] == 'adj' and kk[1] == b) for kk in ks[:si]):
+                            continue
+                        r = open_[b] = {'first': li, 'm': [], 'd': 0}
+                    r['m'].append((li, si, w, off + r['d']))
+                elif k[0] == 'adj':
+                    if k[1] in open_: open_[k[1]]['d'] += k[2]
+                elif k[0] == 'set':
+                    for reg in k[1]:
+                        if reg in open_: close(reg)
+        for b in list(open_): close(b)
+        if not runs:
+            out.extend(lines[i:j]); i = j; continue
+        # runs may overlap in lines (two bases): take them first come, non-overlapping
+        runs.sort(key=lambda r: (r[0], r[1]))
+        chosen, last = [], -1
+        for r in runs:
+            if r[0] > last:
+                chosen.append(r); last = r[1]
+        pos = 0
+        for (fl, ll, b, mem, lo, hi) in chosen:
+            out.extend(lines[i + pos:i + fl])
+            span = hi - lo
+            memset = {(l, s): (w, o) for l, s, w, o in mem}
+            fast = []
+            for l in range(fl, ll + 1):
+                sts = _sr_line(lines[i + l])[0]; parts = []
+                for si, s in enumerate(sts):
+                    if (l, si) in memset:
+                        w, o = memset[(l, si)]
+                        k = info[l][si]
+                        if _SR_VERIFY:
+                            parts.append("PPU_SRV(_sre, 0x%X, %s, %d);" % (o - lo, _sr_args(lines[i + l].strip() and s, s.index('('))[0][0], w // 8))
+                        parts.append("PPU_SRW%d(_srp, 0x%X, %s);" % (w, o - lo, k[4]))
+                    else:
+                        parts.append(s if s.endswith('}') or s.endswith(';') else s + ';')
+                fast.append("        " + " ".join(parts))
+            rc = " ".join("PPU_SRC(_sre, 0x%X, %d)" % (o - lo, w // 8) for _l, _s, w, o in mem)
+            ea = "%s + %d" % (b, lo) if lo >= 0 else "%s - %d" % (b, -lo)
+            out.append("        { const uint32_t _sre = (uint32_t)(%s); uint8_t* const _srp = _mm.vb + _sre; (void)_srp;" % ea)
+            out.append("        if (__builtin_expect(PPU_SRUN_OK(_sre, %du), 1)) {   /* PPU_ST_RUNS: %d stores off %s */" % (span, len(mem), b))
+            out.extend(fast)
+            out.append("        PPU_SRUN_END(_sre, %du, %s);" % (span, rc))
+            out.append("        } else {")
+            out.extend(lines[i + fl:i + ll + 1])
+            out.append("        } }")
+            pos = ll + 1
+            if stats is not None:
+                stats["st_runs"] = stats.get("st_runs", 0) + 1
+                stats["st_run_stores"] = stats.get("st_run_stores", 0) + len(mem)
+        out.extend(lines[i + pos:j])
+        i = j
+    return out
+
+
+def _sr_inl() -> str:
+    """PPU_ST_RUNS: the accessors always inline. A run's careful copy is cold (the run's test is expected to
+    pass), and clang does not inline into cold code: an accessor called there takes &_mm, which then lives in
+    memory for the whole function (four stores at every entry)."""
+    return " __attribute__((always_inline))" if _on("PPU_ST_RUNS") else ""
+
+
 def _lean_on() -> bool:
     return _on("PPU_LEAN_MEM")
 
@@ -325,7 +651,7 @@ def _mm_block(movbe: bool, pmap: bool, toc: bool, lean: bool = False) -> str:
     for w in (8, 16, 32, 64):
         T, n = W[w], w // 8
         poll = " && __builtin_expect(ea != m->poll, 1)" if w == 32 else ""
-        L.append("static inline %s vm_read%d_mm(const ppu_mm* m, uint64_t a)\n{\n    const uint32_t ea = (uint32_t)a;" % (T, w))
+        L.append("static inline%s %s vm_read%d_mm(const ppu_mm* m, uint64_t a)\n{\n    const uint32_t ea = (uint32_t)a;" % (_sr_inl(), T, w))
         if lean:   # PPU_LEAN_MEM: the access alone
             acc = ("*(volatile const uint8_t*)(m->vb + ea)" if w == 8 else
                    "__builtin_bswap%d(*(volatile const ppu_u%du*)(m->vb + ea))" % (w, w))
@@ -352,8 +678,11 @@ def _mm_block(movbe: bool, pmap: bool, toc: bool, lean: bool = False) -> str:
         if toc:
             L.append("void ppu_toc_write_hit(uint32_t ea, uint32_t n);")
         L.append("#ifdef __cplusplus\n}\n#endif")
-        L.append("static inline int vm_pm_fast(uint32_t ea)\n{\n"
-                 "    return __atomic_load_n(&g_ppu_st_pmap[ea >> 12], __ATOMIC_RELAXED) == 1u;\n}")
+        if _on("PPU_ST_CMPB"):   # (cg1) the byte compared in memory: see _ST_CMPB
+            L.append(_ST_CMPB.rstrip("\n"))
+        else:
+            L.append("static inline int vm_pm_fast(uint32_t ea)\n{\n"
+                     "    return __atomic_load_n(&g_ppu_st_pmap[ea >> 12], __ATOMIC_RELAXED) == 1u;\n}")
         if toc:   # a store that may touch a folded TOC entry says so first (its page is never fast)
             L.append("#define PPU_PM_WATCH(ea, n) do { if (__builtin_expect((uint32_t)(ea) - (PPU_TOC_LO - (n) + 1u) < "
                      "(PPU_TOC_HI - PPU_TOC_LO + (n) - 1u), 0)) ppu_toc_write_hit((uint32_t)(ea), (n)); } while (0)")
@@ -364,7 +693,7 @@ def _mm_block(movbe: bool, pmap: bool, toc: bool, lean: bool = False) -> str:
         v = "v" if w == 8 else "__builtin_bswap%d(v)" % w
         st = ("__atomic_store_n(m->vb + ea, v, __ATOMIC_RELAXED)" if (w == 8 and not movbe) else
               "VM_MM_ST(%s, m, ea, %s)" % (T, v))
-        L.append("static inline void vm_write%d_mm(const ppu_mm* m, uint64_t a, %s v)\n{\n    const uint32_t ea = (uint32_t)a;" % (w, T))
+        L.append("static inline%s void vm_write%d_mm(const ppu_mm* m, uint64_t a, %s v)\n{\n    const uint32_t ea = (uint32_t)a;" % (_sr_inl(), w, T))
         if pmap:
             L.append("    if (__builtin_expect(vm_pm_fast(ea), 1)) {")
             L.append("        %s;" % st)
@@ -377,6 +706,10 @@ def _mm_block(movbe: bool, pmap: bool, toc: bool, lean: bool = False) -> str:
             L.append("    PPU_PM_WATCH(ea, %du);" % n)
         L.append("    if (vm_mm_st_ok(m, ea, %d)) { %s; vm_mm_after(m, ea, %d); return; }" % (n, st, n))
         L.append("    (vm_write%d)(a, v);   /* the out-of-line accessor, not the macro */\n}" % w)
+    if pmap and movbe and _on("PPU_ST_RUNS"):   # (cg1) see store_runs
+        if _on("PPU_ST_RUNS_VERIFY"):
+            L.append("#define PPU_ST_RUNS_VERIFY 1")
+        L.append(_SR_MACROS.strip("\n"))
     return "\n".join(L) + "\n"
 
 
@@ -448,6 +781,33 @@ def _toc_on() -> bool:
     return _on("PPU_TOC_FOLD") and bool(_TOC.get("fold"))
 
 
+def _toc_leaks(mn: str, operands: str) -> bool:
+    """Could this instruction write the TOC or hand an address in it on (see above)?"""
+    if "r2" not in operands:
+        return False
+    ops = [t.strip() for t in re.split(r"[,()]", operands) if t.strip()]
+    if "r2" not in ops:
+        return False
+    if mn.startswith(("lf", "stf", "lv", "stv")):
+        ops = ops[1:]          # the first operand is an FPR / VR (printed as rN): not r2
+        # r2 as a load's base or index: fine; an FP/vector store with r2 as base or index
+        return "r2" in ops and not mn.startswith("l")
+    if mn in _TOC_LOADS:
+        return False               # r2 as base/index of a load, or as its target
+    if mn in _GPR_FIRST_STORES or mn.startswith("st"):
+        # the TOC save on the stack is no leak
+        return not (ops[0] == "r2" and "r2" not in ops[1:] and ops[-1] == "r1" and mn in ("std", "stw"))
+    if mn.startswith("mt"):
+        return True                # r2 into CTR / LR / an SPR
+    if mn in ("dcbz", "dcbt", "dcbtst", "dcbf", "dcbst", "icbi", "dcba"):
+        return mn == "dcbz"
+    if mn.startswith("cmp") or mn in ("tw", "td", "twi", "tdi"):
+        return False               # compares and traps read r2 and write no GPR
+    # an instruction computing r2 itself (crt0's li/oris/ori r2) is none; r2 flowing into another
+    # register (or CTR/LR, or memory) is
+    return ops[0] != "r2"
+
+
 def toc_setup(toc_base: int, elf_path: str, insns, bounds=None) -> None:
     """PPU_TOC_FOLD: find the TOC section, prove the EBOOT never writes it (see above), keep its bytes.
     `insns`: the decoded executable segments; `bounds`: the lifted functions' [start, end) -- only
@@ -476,7 +836,18 @@ def toc_setup(toc_base: int, elf_path: str, insns, bounds=None) -> None:
     if lo is None:
         print(f"  PPU_TOC_FOLD: no section at TOC-0x8000 (0x{toc_base - 0x8000:X}) -> off")
         return
+    # Every place with one of the words that could write or leak it (an instruction's text is its
+    # word's: each different word is looked at once) ...
+    seen: dict = {}
     bad = []
+    for ins in insns:
+        leaks = seen.get(ins.raw)
+        if leaks is None:
+            leaks = seen[ins.raw] = _toc_leaks(ins.mnemonic, ins.operands or "")
+        if leaks:
+            bad.append(ins)
+    # ... inside the lifted functions.
+    n_insns = len(insns)
     if bounds:
         import bisect
         bs = []
@@ -486,43 +857,12 @@ def toc_setup(toc_base: int, elf_path: str, insns, bounds=None) -> None:
             else:
                 bs.append([s, e])
         starts = [s for s, _e in bs]
+        n_insns = sum(e - s for s, e in bs) // 4
 
         def lifted(a):
             k = bisect.bisect_right(starts, a) - 1
             return k >= 0 and a < bs[k][1]
-        insns = [i for i in insns if lifted(i.addr)]
-    for ins in insns:
-        ops = [t.strip() for t in re.split(r"[,()]", ins.operands or "") if t.strip()]
-        if "r2" not in ops:
-            continue
-        mn = ins.mnemonic
-        if mn.startswith("lf") or mn.startswith("stf") or mn.startswith("lv") or mn.startswith("stv"):
-            ops = ops[1:]          # the first operand is an FPR / VR (printed as rN): not r2
-            if "r2" not in ops:
-                continue
-            if mn.startswith("l"):
-                continue           # r2 as a load's base or index
-            bad.append(ins)        # an FP/vector store with r2 as base or index
-            continue
-        if mn in _TOC_LOADS:
-            continue               # r2 as base/index of a load, or as its target
-        if mn in _GPR_FIRST_STORES or mn.startswith("st"):
-            if ops[0] == "r2" and "r2" not in ops[1:] and ops[-1] == "r1" and mn in ("std", "stw"):
-                continue           # the TOC save on the stack
-            bad.append(ins)
-            continue
-        if mn.startswith("mt"):
-            bad.append(ins)        # r2 into CTR / LR / an SPR
-            continue
-        if mn in ("dcbz", "dcbt", "dcbtst", "dcbf", "dcbst", "icbi", "dcba"):
-            if mn == "dcbz":
-                bad.append(ins)
-            continue
-        if mn.startswith("cmp") or mn in ("tw", "td", "twi", "tdi"):
-            continue               # compares and traps read r2 and write no GPR
-        if ops[0] == "r2":
-            continue               # an instruction computing r2 itself (crt0's li/oris/ori r2)
-        bad.append(ins)            # r2 flows into another register (or CTR/LR, or memory)
+        bad = [i for i in bad if lifted(i.addr)]
     # No word of the loaded image (code, read-only data, data, the TOC itself) holds an address
     # inside the TOC: no static pointer to an entry exists for code to store through.
     phoff, = struct.unpack_from(">Q", b, 0x20)
@@ -532,11 +872,9 @@ def toc_setup(toc_base: int, elf_path: str, insns, bounds=None) -> None:
         pt, _pf, off, va, _pa, fsz, _msz, _al = struct.unpack_from(">IIQQQQQQ", b, phoff + i * phentsize)
         if pt != 1 or not fsz:
             continue
-        seg = b[off:off + fsz]
-        for k in range((-va) & 3, len(seg) - 3, 4):
-            w = int.from_bytes(seg[k:k + 4], "big")
-            if lo <= w < hi:
-                into.append(va + k)
+        first, end = (-va) & 3, min(fsz, len(b) - off)
+        words = struct.unpack_from(">%dI" % max(0, (end - first) // 4), b, off + first)
+        into += [va + first + 4 * k for k, w in enumerate(words) if lo <= w < hi]
     if bad or into:
         print(f"  PPU_TOC_FOLD: off -- {len(bad)} instruction(s) could write or leak the TOC "
               f"({', '.join('%08X %s %s' % (i.addr, i.mnemonic, i.operands) for i in bad[:6])}), "
@@ -544,7 +882,7 @@ def toc_setup(toc_base: int, elf_path: str, insns, bounds=None) -> None:
         return
     _TOC.update(base=toc_base, lo=lo, hi=hi, image=data, fold=True)
     print(f"  PPU_TOC_FOLD: TOC 0x{toc_base:08X}, entries 0x{lo:08X}..0x{hi:08X} ({len(data)} bytes); "
-          f"no store or address computation off r2 in {len(insns)} instructions")
+          f"no store or address computation off r2 in {n_insns} instructions")
 
 
 def _toc_sub(m) -> str:
@@ -897,6 +1235,15 @@ _RE_PATCH_SLOT = re.compile(r"g_ppu_patch\[(\d+)\] == 1\b")
 
 def rewrite_body(lines: list) -> list:
     """A chunk's function lines with the switched-on statement rewrites."""
+    lines = _rewrite_body0(lines)
+    if _on("PPU_ST_RUNS"):   # (cg1) last: on the final text of the stores
+        if not (_on("PPU_ST_PMAP") and _on("PPU_MOVBE")):
+            raise RuntimeError("PPU_ST_RUNS needs PPU_ST_PMAP=1 and PPU_MOVBE=1")
+        lines = store_runs(lines, STATS)
+    return lines
+
+
+def _rewrite_body0(lines: list) -> list:
     if _drain_none() and any("g_trampoline_fn = (void" in ln for ln in lines):
         raise RuntimeError("PPU_DRAIN_NONE: a function of this lift sets the trampoline (a tail jump PPU_XTAIL "
                            "did not make a tail call); the drains cannot be left out")
@@ -913,7 +1260,7 @@ def rewrite_body(lines: list) -> list:
         slots = sorted({int(s) for ln in lines if "g_ppu_patch[" in ln for s in _RE_PATCH_SLOT.findall(ln)})
         lines = lines + ["static const int s_ppu_patch_reg_%d = ppu_patch_register(%d);" % (s, s) for s in slots]
     if _toc_on():   # PPU_TOC_FOLD: TOC entry loads -> the entry's value while the runtime vouches for it
-        lines = [_RE_TOC_LD.sub(_toc_sub, ln) if "vm_read" in ln and "2" in ln else ln for ln in lines]
+        lines = [_RE_TOC_LD.sub(_toc_sub, ln) if "(r2 + " in ln or "(ctx->gpr[2] + " in ln else ln for ln in lines]
     if not _on("PPU_VMX_SSE"):
         return _flow().rewrite(lines)
     out = []

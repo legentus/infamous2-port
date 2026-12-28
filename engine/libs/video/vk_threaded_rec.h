@@ -32,10 +32,22 @@
 #define PS3RECOMP_VK_THREADED_REC_H
 
 #include "rsx_split.h"          /* (rsx-par2) rsx_diag_*: PS3_STALL_MS sees the worker */
+#include "../../runtime/platform/host_place.h"   /* (deck) PS3_CPU_PLACE_VKW */
 #include "rsx_tc.h"             /* (track C) PS3_RSX_BT */
+#if defined(_WIN32) || defined(__linux__)
 #ifdef _WIN32
 #include <intrin.h>
 #pragma comment(lib, "synchronization.lib")   /* WaitOnAddress / WakeByAddressSingle */
+#define TQ_ALIGN64 __declspec(align(64))
+#define TQ_TLS __declspec(thread)
+#else
+/* (deck) Linux: the same worker through the engine's Win32 shim (threads, WaitOnAddress, VirtualAlloc, QPC). */
+#include <x86intrin.h>
+#include <pthread.h>
+#include "../../runtime/platform/win32_compat.h"
+#define TQ_ALIGN64 __attribute__((aligned(64)))
+#define TQ_TLS __thread
+#endif
 
 #define TQ_RING_BYTES (16u << 20)    /* allocated with 4 KB of slack: a wrap filler's header may pass the end */
 
@@ -43,8 +55,12 @@ enum {
     TQ_WRAP = 0, TQ_BARRIER, TQ_CLEARC, TQ_CLEARDS, TQ_CI2B, TQ_CB2I, TQ_BEGINRP, TQ_ENDRP,
     TQ_BINDPIPE, TQ_BINDVB, TQ_BINDDS, TQ_PUSHC, TQ_VIEWPORT, TQ_SCISSOR, TQ_DRAW, TQ_SREF,
     TQ_BINDIB, TQ_DRAWIDX, TQ_DBIAS, TQ_BLIT, TQ_COPYIMG, TQ_RESETQ, TQ_TIMESTAMP,
-    TQ_BEGINCB, TQ_ENDCB, TQ_RESETCB, TQ_UPDDS, TQ_PRESENT, TQ_BCALL, TQ_NOPS
+    TQ_BEGINCB, TQ_ENDCB, TQ_RESETCB, TQ_UPDDS, TQ_PRESENT, TQ_BCALL, TQ_SETVI, TQ_DBOUNDS, TQ_DIIC, TQ_NOPS
 };
+/* (pcr) VK_EXT_vertex_input_dynamic_state's vkCmdSetVertexInputEXT (rsx_vulkan_backend.c loads it): NULL = none */
+static PFN_vkCmdSetVertexInputEXT s_vk_setvi;
+/* (drawmerge) VK_KHR_draw_indirect_count's vkCmdDrawIndexedIndirectCountKHR (PS3_PC_DMERGE bit 2): NULL = none */
+static PFN_vkCmdDrawIndexedIndirectCountKHR s_vk_diic;
 
 typedef struct { u32 op, size; VkCommandBuffer cb; } tq_hdr;   /* size: whole record, 8-aligned */
 
@@ -58,10 +74,10 @@ static struct {
     VkResult err; u32 err_op;   /* the worker's first failed Begin/End/Reset */
     u64 n_cmds, n_syncs, n_wakes, n_full;
 } s_tq;
-static __declspec(align(64)) volatile u64  s_tq_w;     /* published write position */
-static __declspec(align(64)) volatile u64  s_tq_r;     /* consumed position (worker) */
-static __declspec(align(64)) volatile LONG s_tq_sleep; /* worker is (about to be) asleep */
-static __declspec(align(64)) volatile LONG s_tq_bell;  /* rsx3: rung (incremented) to wake the worker in WAKE_KB mode */
+static TQ_ALIGN64 volatile u64  s_tq_w;     /* published write position */
+static TQ_ALIGN64 volatile u64  s_tq_r;     /* consumed position (worker) */
+static TQ_ALIGN64 volatile LONG s_tq_sleep; /* worker is (about to be) asleep */
+static TQ_ALIGN64 volatile LONG s_tq_bell;  /* rsx3: rung (incremented) to wake the worker in WAKE_KB mode */
 static volatile LONG s_tq_quit;
 static u64 s_tq_spin_ticks = 500000ull;   /* PS3RECOMP_VK_TQ_SPIN_US (vk_tq_install) */
 static u64 s_tq_wake_bytes;               /* PS3RECOMP_VK_TQ_WAKE_KB (vk_tq_install) */
@@ -69,12 +85,13 @@ static u64 s_tq_wake_bytes;               /* PS3RECOMP_VK_TQ_WAKE_KB (vk_tq_inst
  * the submit and vkQueuePresentKHR -- is one more record in the ring, run by the
  * worker. The worker's own calls through the thunks go straight to the driver
  * (t_tq_worker), and a drain asked for on the worker is a no-op. */
-static __declspec(thread) int t_tq_worker;
+static TQ_TLS int t_tq_worker;
 static int s_tq_nodrain;                                  /* producer: the next drains are not needed */
 static u64 s_tq_pres_sent;                                /* producer: presents queued */
-static __declspec(align(64)) volatile u64 s_tq_pres_done; /* worker: presents submitted */
+static TQ_ALIGN64 volatile u64 s_tq_pres_done; /* worker: presents submitted */
 typedef struct { tq_hdr h; VkFence fence; VkSemaphore acq;
-                 VkImage img; VkImageView view; u32 w, ht; u64 seq; u32 hold; } tq_present_rec;
+                 VkImage img; VkImageView view; u32 w, ht; u64 seq; u32 hold;
+                 u32 cap_per, cap_ok; u64 cap_rd; } tq_present_rec;   /* (cap-pacing) vk_cap_present */
 static void vk_present_exec(const tq_present_rec* r);    /* rsx_vulkan_backend.c */
 
 /* The real entry points (the worker's). */
@@ -84,7 +101,7 @@ static void vk_present_exec(const tq_present_rec* r);    /* rsx_vulkan_backend.c
     X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) \
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) \
     X(vkCmdDraw) X(vkCmdSetStencilReference) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) \
-    X(vkCmdSetDepthBias) X(vkCmdBlitImage) X(vkCmdCopyImage) X(vkCmdResetQueryPool) \
+    X(vkCmdSetDepthBias) X(vkCmdSetDepthBounds) X(vkCmdBlitImage) X(vkCmdCopyImage) X(vkCmdResetQueryPool) \
     X(vkCmdWriteTimestamp) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
     X(vkResetCommandBuffer) X(vkQueueSubmit) X(vkUpdateDescriptorSets)     X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyBuffer) X(vkFreeMemory)     X(vkDestroyFramebuffer) X(vkDestroySampler) X(vkDestroyPipeline) X(vkDestroyRenderPass)     X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) X(vkDestroyQueryPool)
 #define TQ_DECLARE(name) static PFN_##name r##name;
@@ -98,6 +115,13 @@ static DWORD WINAPI tq_worker(LPVOID arg)
     (void)arg;
     t_tq_worker = 1;
     rsx_diag_thread_here(RSX_DIAG_WORKER);   /* (rsx-par2) PS3_STALL_MS sees this thread */
+#ifndef _WIN32
+    pthread_setname_np(pthread_self(), "rsx_vk_record");
+    /* (deck) PS3_CPU_PLACE_VKW=1 with PS3_CPU_PLACE=rsxcore: this worker takes the RSX core's other hardware
+     * thread (the one rsxcore leaves idle) instead of the shared CPUs, where the SPU threads keep it waiting. */
+    { const char* pv = getenv("PS3_CPU_PLACE_VKW");
+      if (pv && pv[0] == '1') (void)ps3_host_place_rsx_sibling(); }
+#endif
     u64 r = s_tq_r;
     for (;;) {
         const LONG bell = __atomic_load_n(&s_tq_bell, __ATOMIC_ACQUIRE);   /* before w: a ring after this is seen */
@@ -117,29 +141,33 @@ static DWORD WINAPI tq_worker(LPVOID arg)
         }
         if (s_tq_quit) break;
         if (s_tq_wake_bytes) {                            /* sleep on the bell (or 2 ms) */
+            const uint64_t fi0 = PS3_FT_ON() ? ps3_ft_now() : 0;   /* (jw) the worker's idle on the timeline */
             InterlockedExchange(&s_tq_sleep, 1);
             LONG seen = bell;
             if (__atomic_load_n(&s_tq_bell, __ATOMIC_ACQUIRE) == bell && !s_tq_quit &&
                 __atomic_load_n(&s_tq_w, __ATOMIC_ACQUIRE) - r < s_tq_wake_bytes)
                 WaitOnAddress((volatile VOID*)&s_tq_bell, &seen, sizeof seen, 2);
             InterlockedExchange(&s_tq_sleep, 0);
+            if (fi0) ps3_ft_span(PS3_FT_TQ_IDLE, 0, 2, 0, fi0, ps3_ft_now());
             continue;
         }
         /* idle: spin a little (PS3RECOMP_VK_TQ_SPIN_US), then sleep until the
          * producer wakes it -- which it does only once PS3RECOMP_VK_TQ_WAKE_KB of
          * records are waiting, at a present, a drain or a full ring (tq_wake). */
         const u64 t0 = __rdtsc();
+        const uint64_t fi0 = PS3_FT_ON() ? ps3_ft_now() : 0;   /* (jw) the worker's idle (spin, then sleep) on the timeline */
         int got = 0;
         while (__rdtsc() - t0 < s_tq_spin_ticks) {
             for (int k = 0; k < 16; k++) _mm_pause();
             if (__atomic_load_n(&s_tq_w, __ATOMIC_ACQUIRE) != r || s_tq_quit) { got = 1; break; }
         }
-        if (got) continue;
+        if (got) { if (fi0) ps3_ft_span(PS3_FT_TQ_IDLE, 0, 0, 0, fi0, ps3_ft_now()); continue; }
         InterlockedExchange(&s_tq_sleep, 1);
         u64 seen = r;
         if (__atomic_load_n(&s_tq_w, __ATOMIC_ACQUIRE) == r && !s_tq_quit)
             WaitOnAddress((volatile VOID*)&s_tq_w, &seen, sizeof seen, 2);
         InterlockedExchange(&s_tq_sleep, 0);
+        if (fi0) ps3_ft_span(PS3_FT_TQ_IDLE, 0, 1, 0, fi0, ps3_ft_now());
     }
     return 0;
 }
@@ -202,6 +230,7 @@ static void vk_tq_sync(void)
     }
     rsx_diag_wait(NULL);
     s_tqw_ns += ps3_ft_now() - tw0;
+    if (PS3_FT_ON()) ps3_ft_span(PS3_FT_TQ_WAIT, 0, 0, 0, tw0, ps3_ft_now());   /* (jw) */
     if (s_tq.err != VK_SUCCESS) {
         fprintf(stderr, "[RSX vulkan] threaded recording: op %u failed (VkResult %d)\n",
                 s_tq.err_op, (int)s_tq.err);
@@ -224,6 +253,7 @@ static void vk_tq_present_wait(u64 seq)
     }
     rsx_diag_wait(NULL);
     s_tqw_ns += ps3_ft_now() - tw0;
+    if (PS3_FT_ON()) ps3_ft_span(PS3_FT_TQ_WAIT, 0, 1, 0, tw0, ps3_ft_now());   /* (jw) */
 }
 
 /* Room for one record of `bytes` (header included); NULL: record it directly. */
@@ -244,6 +274,7 @@ static u8* tq_alloc(u32 op, u32 bytes, VkCommandBuffer cb)
         while (pos + fill + bytes - __atomic_load_n(&s_tq_r, __ATOMIC_ACQUIRE) > TQ_RING_BYTES) _mm_pause();
         rsx_diag_wait(NULL);
         s_tqw_ns += ps3_ft_now() - tw0;
+        if (PS3_FT_ON()) ps3_ft_span(PS3_FT_TQ_WAIT, 0, 2, 0, tw0, ps3_ft_now());   /* (jw) */
     }
     if (fill) {
         tq_hdr* f = (tq_hdr*)(s_tq.ring + off);
@@ -271,12 +302,15 @@ typedef struct { tq_hdr h; VkImage img; VkImageLayout lay; VkBuffer buf; u32 n; 
 typedef struct { tq_hdr h; VkRenderPassBeginInfo bi; VkSubpassContents contents; } tq_beginrp;
 typedef struct { tq_hdr h; VkPipelineBindPoint bp; VkPipeline pipe; } tq_bindpipe;
 typedef struct { tq_hdr h; u32 first, n; } tq_bindvb;   /* VkBuffer[n], VkDeviceSize[n] */
+typedef struct { tq_hdr h; u32 nb, na; } tq_setvi;
+typedef struct { tq_hdr h; VkBuffer b, cb; VkDeviceSize o, co; u32 max, stride; } tq_diic;   /* (drawmerge) */      /* (pcr) VkVertexInputBindingDescription2EXT[nb], ...AttributeDescription2EXT[na] */
 typedef struct { tq_hdr h; VkPipelineBindPoint bp; VkPipelineLayout lay; u32 first, n, ndyn; } tq_bindds;
 typedef struct { tq_hdr h; VkPipelineLayout lay; VkShaderStageFlags st; u32 off, size; } tq_pushc;
 typedef struct { tq_hdr h; u32 first, n; } tq_vpsc;
 typedef struct { tq_hdr h; u32 a, b, c, d; int32_t e; } tq_draw;
 typedef struct { tq_hdr h; VkBuffer buf; VkDeviceSize off; VkIndexType type; } tq_bindib;
 typedef struct { tq_hdr h; float c, cl, s; } tq_dbias;
+typedef struct { tq_hdr h; float mn, mx; } tq_dbounds;   /* (M3) vkCmdSetDepthBounds */
 typedef struct { tq_hdr h; VkImage src; VkImageLayout sl; VkImage dst; VkImageLayout dl; u32 n; VkFilter f; } tq_imgcopy;
 typedef struct { tq_hdr h; VkQueryPool pool; u32 a, b; VkPipelineStageFlagBits st; } tq_query;
 typedef struct { tq_hdr h; VkCommandBufferBeginInfo bi; } tq_begincb;
@@ -328,6 +362,11 @@ static void tq_exec(const u8* p)
     case TQ_BINDVB: { const tq_bindvb* r = (const tq_bindvb*)p;
         const VkBuffer* b = (const VkBuffer*)(r + 1);
         rvkCmdBindVertexBuffers(cb, r->first, r->n, b, (const VkDeviceSize*)(b + r->n)); break; }
+    case TQ_DIIC: { const tq_diic* r = (const tq_diic*)p;   /* (drawmerge) */
+        if (s_vk_diic) s_vk_diic(cb, r->b, r->o, r->cb, r->co, r->max, r->stride); break; }
+    case TQ_SETVI: { const tq_setvi* r = (const tq_setvi*)p;   /* (pcr) */
+        const VkVertexInputBindingDescription2EXT* b = (const VkVertexInputBindingDescription2EXT*)(r + 1);
+        if (s_vk_setvi) s_vk_setvi(cb, r->nb, b, r->na, (const VkVertexInputAttributeDescription2EXT*)(b + r->nb)); break; }
     case TQ_BINDDS: { const tq_bindds* r = (const tq_bindds*)p;
         const VkDescriptorSet* s = (const VkDescriptorSet*)(r + 1);
         rvkCmdBindDescriptorSets(cb, r->bp, r->lay, r->first, r->n, s, r->ndyn,
@@ -344,6 +383,7 @@ static void tq_exec(const u8* p)
     case TQ_SREF: { const tq_draw* r = (const tq_draw*)p; rvkCmdSetStencilReference(cb, r->a, r->b); break; }
     case TQ_BINDIB: { const tq_bindib* r = (const tq_bindib*)p; rvkCmdBindIndexBuffer(cb, r->buf, r->off, r->type); break; }
     case TQ_DBIAS: { const tq_dbias* r = (const tq_dbias*)p; rvkCmdSetDepthBias(cb, r->c, r->cl, r->s); break; }
+    case TQ_DBOUNDS: { const tq_dbounds* r = (const tq_dbounds*)p; rvkCmdSetDepthBounds(cb, r->mn, r->mx); break; }
     case TQ_BLIT: { const tq_imgcopy* r = (const tq_imgcopy*)p;
         rvkCmdBlitImage(cb, r->src, r->sl, r->dst, r->dl, r->n, (const VkImageBlit*)(r + 1), r->f); break; }
     case TQ_COPYIMG: { const tq_imgcopy* r = (const tq_imgcopy*)p;
@@ -462,6 +502,29 @@ static void VKAPI_CALL tq_vkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPo
     tq_bindpipe* r = (tq_bindpipe*)p; r->bp = bp; r->pipe = pipe;
     tq_commit(p);
 }
+/* (pcr) vkCmdSetVertexInputEXT through the recording worker when it runs (it is no core command, so not in TQ_FNS) */
+static void vk_cmd_setvi(VkCommandBuffer cb, u32 nb, const VkVertexInputBindingDescription2EXT* b, u32 na,
+                         const VkVertexInputAttributeDescription2EXT* a)
+{
+    if (!s_vk_setvi) return;
+    if (!s_tq.on) { s_vk_setvi(cb, nb, b, na, a); return; }
+    u8* p = tq_alloc(TQ_SETVI, sizeof(tq_setvi) + TQ_ARR(*b, nb) + TQ_ARR(*a, na), cb);
+    if (!p) { s_vk_setvi(cb, nb, b, na, a); return; }
+    tq_setvi* r = (tq_setvi*)p; r->nb = nb; r->na = na;
+    memcpy(r + 1, b, TQ_ARR(*b, nb));
+    memcpy((u8*)(r + 1) + TQ_ARR(*b, nb), a, TQ_ARR(*a, na));
+    tq_commit(p);
+}
+/* (drawmerge) vkCmdDrawIndexedIndirectCountKHR through the recording worker when it runs (no core command) */
+static void vk_cmd_diic(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer cbuf, VkDeviceSize co, u32 max, u32 stride)
+{
+    if (!s_vk_diic) return;
+    if (!s_tq.on) { s_vk_diic(cb, b, o, cbuf, co, max, stride); return; }
+    u8* p = tq_alloc(TQ_DIIC, sizeof(tq_diic), cb);
+    if (!p) { s_vk_diic(cb, b, o, cbuf, co, max, stride); return; }
+    tq_diic* r = (tq_diic*)p; r->b = b; r->o = o; r->cb = cbuf; r->co = co; r->max = max; r->stride = stride;
+    tq_commit(p);
+}
 static void VKAPI_CALL tq_vkCmdBindVertexBuffers(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* b, const VkDeviceSize* o)
 {
     u8* p = tq_alloc(TQ_BINDVB, sizeof(tq_bindvb) + TQ_ARR(*b, n) + TQ_ARR(*o, n), cb);
@@ -539,6 +602,15 @@ static void VKAPI_CALL tq_vkCmdSetDepthBias(VkCommandBuffer cb, float c, float c
     u8* p = tq_alloc(TQ_DBIAS, sizeof(tq_dbias), cb);
     if (!p) { rvkCmdSetDepthBias(cb, c, cl, s); return; }
     tq_dbias* r = (tq_dbias*)p; r->c = c; r->cl = cl; r->s = s;
+    tq_commit(p);
+}
+/* (M3, 2026-11-29) NV4097 depth bounds as the device's test: through the ring like every vkCmd* (called directly
+ * from the RSX thread it recorded into a command buffer the worker owned: the driver faulted) */
+static void VKAPI_CALL tq_vkCmdSetDepthBounds(VkCommandBuffer cb, float mn, float mx)
+{
+    u8* p = tq_alloc(TQ_DBOUNDS, sizeof(tq_dbounds), cb);
+    if (!p) { rvkCmdSetDepthBounds(cb, mn, mx); return; }
+    tq_dbounds* r = (tq_dbounds*)p; r->mn = mn; r->mx = mx;
     tq_commit(p);
 }
 static void VKAPI_CALL tq_vkCmdBlitImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst,
@@ -669,11 +741,34 @@ static int vk_tq_diag(char* buf, int size)
                     (unsigned long long)s_tq_w, (unsigned long long)s_tq_r, (unsigned long long)s_tq.wlocal,
                     (long)s_tq_sleep, s_tq.direct, (unsigned long long)s_tq_pres_done, (unsigned long long)s_tq_pres_sent);
 }
+/* F2 > Graphics > Multithreaded rendering: whether the recording worker runs in this session. */
+int vk_tq_running(void) { return s_tq.ring != NULL; }
+
+/* Whether the worker is on when PS3RECOMP_VK_THREADED is not set (the menu shows it as the default). */
+int vk_tq_default_on(void)
+{
+#ifdef _WIN32
+    return 1;   /* default on (2026-11-08) */
+#else
+    /* (deck) Linux: on with 6 or more physical cores, off below. On the Steam Deck (RADV, 4 cores at 15 W) it
+     * measured slower in the umbrella plaza, 2026-11-17: off 40.0/37.9 fps, on 38.0/36.8, on with the worker on
+     * the RSX core's other CPU (PS3_CPU_PLACE_VKW=1) 37.2, with PS3RECOMP_VK_BT=1 as well 35.8. On a 6-core
+     * desktop (i7-8700K at 5 GHz, RTX 3080, NVIDIA driver) it is the other way round: the draw engine (rsx_exec)
+     * was the limit at ~89% of a core; with the worker it fell to ~79% (the worker ~25%), the draw-engine time in
+     * the slowest frames 19.4 -> 15.0 ms and the median fps 67 -> 91. */
+    extern int ps3_host_cores(void);
+    return ps3_host_cores() >= 6;
+#endif
+}
+
 static void vk_tq_install(void)
 {
     const char* e = getenv("PS3RECOMP_VK_THREADED");
     const char* b = getenv("PS3RECOMP_VK_BATCH");
-    if ((e && e[0] == '0') || (b && b[0] == '0')) return;   /* default on (2026-11-08) */
+    const int on = (e && e[0]) ? e[0] != '0' : vk_tq_default_on();
+    fprintf(stderr, "[RSX vulkan] multithreaded rendering (recording worker): %s (%s)\n", on ? "on" : "off",
+            (e && e[0]) ? "PS3RECOMP_VK_THREADED" : "default for this CPU");
+    if (!on || (b && b[0] == '0')) return;
     s_tq.ring = (u8*)VirtualAlloc(NULL, TQ_RING_BYTES + 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!s_tq.ring) return;
 #define TQ_SAVE(name) r##name = p##name;
@@ -684,10 +779,9 @@ static void vk_tq_install(void)
       const char* sp = getenv("PS3RECOMP_VK_TQ_SPIN_US"); const char* wk = getenv("PS3RECOMP_VK_TQ_WAKE_KB");
       const double spin_us = sp ? atof(sp) : 20.0;
       const long wake_kb = wk ? atol(wk) : (vk_bt_env() ? 0L : 64L);
-      LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
-      const u64 c0 = __rdtsc();
-      do { QueryPerformanceCounter(&b); } while ((b.QuadPart - a.QuadPart) * 1000000 < f.QuadPart * 2000);   /* 2 ms */
-      const double ticks_per_us = (double)(__rdtsc() - c0) * (double)f.QuadPart / ((double)(b.QuadPart - a.QuadPart) * 1e6);
+      /* (specs, 2026-12-07) the TSC's rate from what the CPU / OS report (host_place.c), no longer timed for 2 ms here */
+      extern double ps3_host_tsc_per_us(void);
+      const double ticks_per_us = ps3_host_tsc_per_us();
       s_tq_spin_ticks = (u64)(spin_us * ticks_per_us);
       s_tq_wake_bytes = wake_kb > 0 ? (u64)wake_kb << 10 : 0;
       fprintf(stderr, "[RSX vulkan] recording worker: idle spin %.0f us, wake at %ld KB (PS3RECOMP_VK_TQ_SPIN_US / _WAKE_KB)\n",
@@ -695,6 +789,7 @@ static void vk_tq_install(void)
     s_tq.thread = CreateThread(NULL, 0, tq_worker, NULL, 0, NULL);
     if (!s_tq.thread) { VirtualFree(s_tq.ring, 0, MEM_RELEASE); s_tq.ring = NULL; return; }
     SetThreadPriority(s_tq.thread, GetThreadPriority(GetCurrentThread()));
+#ifdef _WIN32
     /* =2 (rsx3: the default; =1 = on, unpinned): the worker on the E-cores (hybrid CPUs). Its real
      * driver work is ~1-2 ms a frame; on a P-core its idle spin shared a core with the hot threads. */
     if ((!e && !vk_bt_env()) || (e && atoi(e) == 2)) {
@@ -721,14 +816,19 @@ static void vk_tq_install(void)
     { typedef HRESULT (WINAPI *set_desc_fn)(HANDLE, PCWSTR);
       set_desc_fn sd = (set_desc_fn)(void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetThreadDescription");
       if (sd) sd(s_tq.thread, L"rsx_vk_record"); }
+#endif
 #define TQ_SWAP(name) p##name = tq_##name;
     TQ_FNS(TQ_SWAP)
 #undef TQ_SWAP
     s_tq.running = 1;
     g_rsx_diag_backend = vk_tq_diag;          /* (rsx-par2) */
     s_tq.on = 1;
+#ifdef _WIN32
     fprintf(stderr, "[RSX vulkan] threaded command recording on (PS3RECOMP_VK_THREADED=0 = off, %u MB ring; worker hosttid=%lu, producer hosttid=%lu)\n",
             TQ_RING_BYTES >> 20, (unsigned long)GetThreadId(s_tq.thread), (unsigned long)GetCurrentThreadId());
+#else
+    fprintf(stderr, "[RSX vulkan] threaded command recording on (PS3RECOMP_VK_THREADED=0 = off, %u MB ring)\n", TQ_RING_BYTES >> 20);
+#endif
 }
 
 /* Drain, stop the worker and put the real entry points back. */
@@ -749,11 +849,19 @@ static void vk_tq_stop(void)
             (unsigned long long)s_tq.n_wakes, (unsigned long long)s_tq.n_full);
 }
 
-#else   /* not Windows: the switch does not exist */
+#else   /* neither Windows nor Linux: the switch does not exist */
+int vk_tq_running(void) { return 0; }
+int vk_tq_default_on(void) { return 0; }
 static void vk_tq_install(void) {}
 static void vk_tq_stop(void) {}
 static void vk_tq_sync(void) {}
 static struct { int on, running, direct; } s_tq;
+static PFN_vkCmdSetVertexInputEXT s_vk_setvi;   /* (pcr) */
+static PFN_vkCmdDrawIndexedIndirectCountKHR s_vk_diic;   /* (drawmerge) */
+static void vk_cmd_diic(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer cbuf, VkDeviceSize co, u32 max, u32 stride)
+{ if (s_vk_diic) s_vk_diic(cb, b, o, cbuf, co, max, stride); }
+static void vk_cmd_setvi(VkCommandBuffer cb, u32 nb, const VkVertexInputBindingDescription2EXT* b, u32 na,
+                         const VkVertexInputAttributeDescription2EXT* a) { if (s_vk_setvi) s_vk_setvi(cb, nb, b, na, a); }
 static unsigned long long s_tqw_ns;
 #define VK_TQ_NO_ASYNC_PRESENT 1
 #endif

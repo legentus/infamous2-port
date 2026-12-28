@@ -19,7 +19,7 @@
  * Settings: environment variables at start, and the setters below at any time
  * from any thread (they take effect at the next present; a new anisotropy
  * level makes new samplers as textures are next bound):
- *   PS3RECOMP_AA=off|fxaa|smaa        default smaa
+ *   PS3RECOMP_AA=off|fxaa|smaa|smaat  default smaa
  *   PS3RECOMP_SHARPEN=0..1            CAS / RCAS sharpness, 0 = off; default 0.3
  *   PS3RECOMP_UPSCALE=fsr|cas|bilinear  a window larger than the frame: FSR 1
  *                                     (default), CAS's scaling form, or the
@@ -48,7 +48,8 @@ extern "C" {
 #endif
 
 /* ---- settings (the overlay menu; any thread) ---------------------------- */
-enum { VK_POSTFX_AA_OFF = 0, VK_POSTFX_AA_FXAA = 1, VK_POSTFX_AA_SMAA = 2 };
+enum { VK_POSTFX_AA_OFF = 0, VK_POSTFX_AA_FXAA = 1, VK_POSTFX_AA_SMAA = 2,
+       VK_POSTFX_AA_SMAAT = 3 };                /* [smaat] SMAA + sub-pixel jitter + a temporal resolve (vk_smaat.inc) */
 void  vk_postfx_set_aa(int mode);            /* VK_POSTFX_AA_* */
 int   vk_postfx_aa(void);
 void  vk_postfx_set_sharpen(float amount);   /* 0 (off) .. 1, clamped */
@@ -58,12 +59,27 @@ int   vk_postfx_aniso(void);                 /* the level in effect (1 when the 
 enum { VK_POSTFX_UP_FSR = 0, VK_POSTFX_UP_CAS = 1, VK_POSTFX_UP_BILINEAR = 2 };
 void  vk_postfx_set_upscale(int mode);       /* VK_POSTFX_UP_* */
 int   vk_postfx_upscale(void);
-void  vk_postfx_set_render_scale(float s);   /* 1 .. 4 in quarter steps: the next start's */
-float vk_postfx_render_scale(void);          /* the scale in effect this session (1 = 720p) */
+void  vk_postfx_set_render_scale(float s);   /* 1 .. 4 in twelfths: the next start's */
+float vk_postfx_render_scale(void);          /* the scale in effect this session (1 = 720p; [up] 0.5 .. 4) */
 /* [res] the backend: the setting read at start, and the scale it runs at. */
 float vk_postfx_render_scale_wanted(void);
 void  vk_postfx_render_scale_active(float s);
-/* [wide] PS3RECOMP_ASPECT=16:9|auto|21:9|32:9|16:10|<w>:<h>|<w>x<h>|<ratio>, read
+/* [up] PS3RECOMP_UPSCALE_MODE=off|ultra|quality|balanced|performance|<percent 50..100>
+ * ([dlaa] native|dlaa|100: the window's size, FSR 2 / DLSS as anti-aliasing only),
+ * read once at start (vk_upscale.inc): the game drawn at that share of the
+ * window's height (77 / 67 / 59 / 50 %), FSR 1 (or the Upscaling choice) up to
+ * the window at the game's final composite, the HUD and menus drawn after it
+ * at the window's size. Off (the default) = PS3RECOMP_RENDER_SCALE as before. */
+int   vk_postfx_upscale_mode(void);          /* the setting: 0 = off, else the percent */
+void  vk_postfx_set_upscale_mode(int pct);
+/* [up] the backend runs the post chain (AA, FSR / CAS) at the composite: the
+ * present's own pass of a frame of the window's size is then nothing. */
+void  vk_postfx_split_active(int on);
+int   vk_postfx_split(void);
+/* The HUD as the game drew it: AA and sharpening run at the title's composite (vk_postfx_frame), before the HUD,
+ * and the present only scales. Set by the backend (vk_upscale.inc, PS3RECOMP_POST_HUD). */
+void  vk_postfx_hud_after(int on);
+/* [wide] PS3RECOMP_ASPECT=16:9|auto|21:9|32:9|16:10|4:3|<w>:<h>|<w>x<h>|<ratio>, read
  * once at start (docs/WIDESCREEN.md). 16:9 or unset = the game's picture, the
  * old path exactly. auto = the shape of the screen (PS3RECOMP_VK_FULLSCREEN=1)
  * or of PS3RECOMP_VK_WINDOW_SIZE=<w>x<h> (windowed; without it the window is
@@ -123,6 +139,63 @@ float vk_postfx_sampler_aniso(int min_linear, int mip_present);
  * 0 when nothing is on (or nothing can run): blit `src` as before. */
 int   vk_postfx_apply(VkCommandBuffer cmd, VkImage src, VkImageView src_view, uint32_t w, uint32_t h,
                       uint32_t dst_w, uint32_t dst_h, VkImage* out, uint32_t* out_w, uint32_t* out_h);
+/* [up] the same chain at the game's composite (vk_upscale.inc), while
+ * vk_postfx_split_active(1) makes the present's call nothing. */
+/* [up] Camera motion vectors (vk_motion.inc): from `depth` (a depth-aspect view at
+ * w x h) and pc[28] = R (row-major 4x4), S, O, J (see vk_motion.inc) into an RG16F
+ * image at w x h (*out_view). debug: PS3RECOMP_UP_MV_DEBUG's check replaces
+ * `color` (RGBA8, w x h, GENERAL) with the warp error. 0 on success. */
+int   vk_postfx_motion(VkCommandBuffer cmd, VkImageView depth, VkImage color, VkImageView color_view,
+                       uint32_t w, uint32_t h, const float pc[28], int debug, VkImageView* out_view);
+/* (pc/skin) the characters' own vectors (vk_skin_motion.h; GENERAL, at least w x h) for the next vk_postfx_motion, 0 = none */
+void  vk_postfx_motion_own(VkImageView own);
+/* [up] FSR 2.2.1 (vk_fsr2.inc): colour, depth and vectors at rw x rh (views, GENERAL) up to
+ * dw x dh. cam = (near, far, tan half-angle x, tan half-angle y, jitter x, jitter y in
+ * render pixels). 1 with *out (RGBA8, GENERAL) on success, 0 when it cannot run. */
+int   vk_postfx_upscaler(void);   /* [up] the upscaler in use: 0 FSR 1, 1 FSR 2, 2 DLSS (Auto resolved) */
+/* [drs] the split is made for dynamic resolution alone: the upscaler is the spatial one (FSR 1) */
+void  vk_postfx_set_spatial_only(int on);
+/* [drs] the sizes the split will run at and each one's input view: the frame-sized targets exist once per
+ * size, made ahead (n = 0: one size again) */
+void  vk_postfx_steps(int n, const uint32_t* w, const uint32_t* h, const VkImageView* view);
+void  vk_postfx_steps_prepare(VkCommandBuffer cmd);
+void  vk_postfx_views_gone(void);    /* the frame's images are destroyed next (the GPU idle): no set is taken as still right */
+/* (hitch20) the chain made before the first frame that wants it: its programs onto rsx_glsl_ahead's list (round 0: what
+ * the settings use, 1: the rest), then one object a call: 1 = made one or waits for its program, 2 = call again with a
+ * command buffer, 0 = done. Between two frames, the recorder idle. */
+void  vk_postfx_ahead_sources(int round);
+int   vk_postfx_ahead_step(VkCommandBuffer cmd);
+int   vk_postfx_upscaler_setting(void);   /* [up] PS3RECOMP_UPSCALER as chosen: 0 FSR 1, 1 FSR 2, 2 DLSS, 3 Auto */
+void  vk_postfx_set_upscaler(int u);   /* [live] the setting (0..3), while the game runs */
+int   vk_postfx_set_named(const char* name, const char* value);   /* [live] parse + store one setting; 0 = taken */
+VkImage vk_postfx_motion_image(void);   /* [up] vk_motion.inc: the RG16F vectors image */
+/* [up] the temporal upscalers' reactive mask (vk_fsr2.inc) at rw x rh, R8 in GENERAL: characters from the
+ * stencil, particles from the particle layer's alpha (`particles` may be 0). 1 with *img / *view. */
+int   vk_postfx_reactive(VkCommandBuffer cmd, VkImageView stencil, VkImageView particles, uint32_t rw, uint32_t rh,
+                         VkImage* img, VkImageView* view);
+void  vk_postfx_fsr2_set_max(uint32_t w, uint32_t h);   /* [drs] */
+int   vk_postfx_fsr2(VkCommandBuffer cmd, VkImageView color, VkImageView depth, VkImageView mv, VkImageView react,
+                     uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh, const float cam[6], int reset,
+                     VkImage* out, uint32_t* ow, uint32_t* oh);
+/* [smaat] PS3RECOMP_AA=smaat (vk_smaat.inc) at the title's composite: `color` (RGBA8, w x h, GENERAL) is
+ * anti-aliased in place. 1 = done, 0 = it cannot run (the picture is as it was). */
+typedef struct {
+    VkImage     color;
+    VkImageView color_view;
+    VkImageView depth, stencil;        /* the scene's, read in GENERAL */
+    VkImageView particles;             /* the particle layer, or 0 */
+    VkImageView own;                   /* (pc/skin) the characters' own vectors (vk_skin_motion.h), or 0 */
+    uint32_t    w, h;
+    float       a[3][4];               /* (px, py, depth, 1) now -> last frame's pixel (x w, y w, w), both unjittered */
+    float       zc[2];                 /* distance = zc[0] / (zc[1] - depth) */
+    float       jitter[2];             /* this frame's, in pixels (+x right, +y down) */
+    int         reset;
+} vk_smaat_in;
+int   vk_postfx_smaat(VkCommandBuffer cmd, const vk_smaat_in* in);
+void  vk_postfx_set_resolved(int on);  /* the frame about to be presented went through it: no second SMAA */
+int   vk_postfx_sharpen_after(VkCommandBuffer cmd, VkImage src, uint32_t w, uint32_t h, VkImage* out);
+int   vk_postfx_apply_split(VkCommandBuffer cmd, VkImage src, VkImageView src_view, uint32_t w, uint32_t h,
+                            uint32_t dst_w, uint32_t dst_h, VkImage* out, uint32_t* out_w, uint32_t* out_h);
 #endif
 
 #ifdef __cplusplus

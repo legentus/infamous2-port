@@ -63,6 +63,7 @@ typedef enum {
  * SET_TEXTURE_ADDRESS and SET_TEXTURE_CONTROL0 the way rsx_live_draw.c's
  * decode_sampler (1464-1487) reads them. The wrap fields stay as the guest's
  * own 1..8 codes because that is what both backends already translate. */
+struct pc_city_ahead;
 typedef struct rsx_be_sampler_desc {
     u8  min_linear, mag_linear, mip_linear, mip_present;
     u8  wrap_s, wrap_t, wrap_r;
@@ -74,6 +75,9 @@ typedef struct rsx_be_sampler_desc {
      * to the edge texel instead, which is nearer than black for the colours
      * seen (inFAMOUS 2's video chroma planes border at 0x80 = neutral). */
     u8  border;
+    /* 1: the guest's own filtering only (SET_TEXTURE_CONTROL0's anisotropy, no mip bias of ours): the title's HUD,
+     * which the anisotropy setting and a temporal upscaler's mip bias would sharpen past the console's. */
+    u8  guest_only, pad[3];
     float min_lod, max_lod;
     /* [aa] SET_TEXTURE_FILTER [12:0], the guest's LOD bias (signed 4.8 fixed
      * point, RPCS3's decode_fxp<4, 8>); a backend applies it only when asked
@@ -100,6 +104,9 @@ typedef struct rsx_be_render_state {
     u32 stencil_enable, stencil_two_sided;
     u32 s_func, s_func_mask, s_write_mask, s_fail, s_zfail, s_zpass;
     u32 bs_func, bs_fail, bs_zfail, bs_zpass;
+    /* (M3, 2026-11-29) NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE (0x0380 bit 0) on a backend with its own test
+     * (set_depth_bounds returned 1): the bounds themselves are per-draw dynamic state, not pipeline state */
+    u32 depth_bounds;
 } rsx_be_render_state;
 
 /* submit_and_wait reasons, for a backend that wants to log or count them. */
@@ -140,8 +147,15 @@ typedef struct rsx_hattr {
     unsigned long long mod_n;       /* texture-pack replacements read from disk   */
     unsigned long long mod_ns;
     unsigned long long tex_cached;  /* gauge: entries in the cache at the present */
+    /* (dips) the per-frame re-check of CACHED textures (sparse hash + the age-due full hash,
+     * rsx_draw_engine.c), timed only while the play log is on (g_rsx_hattr_on) */
+    unsigned long long rehash_n;    /* cached textures checked                    */
+    unsigned long long rehash_full; /* of those, full content hashes              */
+    unsigned long long rehash_bytes;/* bytes those full hashes read               */
+    unsigned long long rehash_ns;   /* time in the checks (sparse + full)         */
 } rsx_hattr;
 extern rsx_hattr g_rsx_hattr;
+extern int g_rsx_hattr_on;          /* set once by the play log when it opens     */
 
 /* (stutter) The session's texture uploads (new and changed textures: hash,
  * decode, upload), never cleared: the Vulkan backend's exit stats line shows
@@ -215,6 +229,36 @@ extern void (*g_rsx_log_hook)(const char* line, unsigned n);
 extern volatile long g_rsx_hudlog_key;
 
 /* ---- the backend interface ---------------------------------------------- */
+
+struct rsx_be_raw_attr;   /* (pcr) draw_raw's slots, defined after the backend table */
+struct city_cull_view;    /* (city) pc_city_cull.h */
+struct rsx_be_batch;      /* (pc_draws) draw_batch's argument, the same */
+struct rsx_be_skin;       /* (pc_draws) what skin_take hands over */
+/* (post) one pass of the port's own for transparent effects and post processing (rsx_post.inc, vk_post.inc) */
+enum { RSX_BE_POST_ZDOWN, RSX_BE_POST_LAYER_UP, RSX_BE_POST_BLOOM, RSX_BE_POST_BLUR, RSX_BE_POST_DOF, RSX_BE_POST_RUSH, RSX_BE_POST_COUNT };
+typedef struct rsx_be_post {
+    u32 prog;                           /* RSX_BE_POST_* */
+    u32 out, out_w, out_h;              /* the target (ZDOWN: a depth target) and its picture's size, engine pixels */
+    u32 in[3], in_w[3], in_h[3];        /* what it reads, 0 = nothing; the pictures' sizes, engine pixels */
+    u32 zin;                            /* bit i: in[i] is a depth target */
+    u32 x0, y0, x1, y1;                 /* the part of out it touches, engine pixels; x1 0 = all of it */
+    float c[12][4];
+} rsx_be_post;
+typedef struct rsx_be_post_caps {
+    u32 vram_mb, integrated;
+    const float *scale, *scale_x;       /* image pixels per engine pixel of a screen target, live (they follow the load) */
+} rsx_be_post_caps;
+/* (guns) one pass with the guns' lightning (rsx_guns_fx.inc, vk_guns_fx.inc; pc_guns_fx.h has the vertex and the mark) */
+typedef struct rsx_be_gfx {
+    u32 out, out_w, out_h;              /* the picture and its size, engine pixels */
+    u32 depth;                          /* the scene's depth target; 0 = `out` is the finished picture (what lies on it knows no depth) */
+    const void* v; const u16* ix;       /* the triangles: they stay as they are for five pictures more, a backend's thread may read them later */
+    u32 nv, ni, base;                   /* `base` is taken off every index */
+    float view[4];                      /* 1 / the tangents of half the view, the picture's sub-pixel shift */
+    float time;
+    float near_;                 /* the near plane of the picture's depth, cm; 0 = the game's 10 */
+    const void* marks; u32 n_mark;
+} rsx_be_gfx;
 
 typedef struct rsx_draw_backend {
     void* user;
@@ -407,12 +451,35 @@ typedef struct rsx_draw_backend {
      * drew: 3 when the frame was overlay alone (a menu, a comic, a movie:
      * black bars beside its 16:9 picture), 4 otherwise. */
     void (*set_hud)(void* user, int hud, u32 target_w);
+    /* Optional ([up] PS3RECOMP_UPSCALE_MODE, the Vulkan backend's
+     * vk_upscale.inc). Before a draw whose flag differs from the last one
+     * sent: 1 = the title's final composite (a fragment program listed in
+     * PS3_ASPECT_HUD_AFTER), 0 = any other draw. A short-tail draw repeats
+     * the previous draw's programs, so its flag is the one already sent. */
+    void (*set_composite)(void* user, int on);
+    /* Optional ([up] PS3RECOMP_UP_JITTER, vk_upscale.inc). The sub-pixel
+     * camera jitter of engine frame `frame` as a clip-space offset for a
+     * target of the guest screen's size (added to the viewport epilogue's
+     * x/y offset, so every vertex program carries it); 0,0 = none. A pure
+     * function of `frame`: called on the engine's thread, never queued. */
+    void (*get_jitter)(void* user, u32 frame, float out[2]);
+    /* Optional ([up] PS3_UP_CAMERA, vk_upscale.inc): once per frame, at its first
+     * scene draw, the camera for motion vectors: d[0..15] the view-projection
+     * (row-major, row-vector form, the title's GL clip space), d[16..19] the
+     * viewport epilogue's (x scale, y scale, z scale, z offset), d[20..21] its
+     * x/y offset without jitter, d[24..25] the jitter added (host NDC), d[26] 1 on a
+     * camera cut, d[27..30] near, far, tan half-angle x, y. In order
+     * with the draws (queued like set_composite). */
+    void (*set_camera)(void* user, const float d[32]);
     /* Optional. The draw's polygon offset (SET_POLY_OFFSET_FILL_ENABLE,
      * SET_POLYGON_OFFSET_SCALE_FACTOR / _BIAS), 0/0 when off: `constant` in
      * units of the guest depth format's resolution (2^-24 for D24), `slope`
      * times the primitive's depth slope. Encoder state, like set_stencil_ref:
      * called before every draw, never part of the pipeline key. */
     void (*set_depth_bias)(void* user, float constant, float slope);
+    /* (M3) Optional: the next draws' depth bounds (0..1); returns 0 when the backend has no depth-bounds test (the
+     * engine emulates it then). */
+    int (*set_depth_bounds)(void* user, float mn, float mx);
     /* Optional. 1: clamp the draw's depth to [0, 1] instead of clipping at
      * the near/far planes (NV4097_SET_ZMIN_MAX_CONTROL, see
      * eng_apply_depth_clip). Encoder state, called before every draw. */
@@ -441,12 +508,129 @@ typedef struct rsx_draw_backend {
      * backend's own fast path). */
     void (*draw_vbuf_ib_again)(void* user, rsx_topology topology, u32 vbuf,
                                u32 vertex_count, u32 stride, u32 ibuf, u32 index_count);
+    /* Optional (pcr, PS3_PC_RENDER bit 32): an indexed draw whose vertices are the guest's own elements, only
+     * byte-swapped and packed one array per layout slot (data, `bytes` long): the GPU's vertex fetch converts
+     * them (rsx_be_raw_attr). Must draw what draw() would with the float4 expansion of the same elements; a
+     * backend that cannot (no dynamic vertex input, a pipeline not built for it yet) expands them itself. */
+    void (*draw_raw)(void* user, rsx_topology topology, const struct rsx_be_raw_attr* attrs, u32 nattr,
+                     const void* data, u32 bytes, u32 vertex_count, const u32* indices, u32 index_count);
+    /* (pcr) the formats draw_raw takes without expanding: bit (type * 4 + size - 1) for type RSX_VTX_TYPE_*
+     * (1..7), size 1..4 as the array holds it; 0 = none (no dynamic vertex input) */
+    u32 (*raw_formats)(void* user);
+    /* Optional (m4, PS3_PC_GPUSKIN): the next draw_raw's skin data for a skinning-twin pipeline (one whose vertex
+     * program rsx_vp_apply_skin rewrote): palette rows (3 per matrix) and 4 rows per vertex of the draw (vertex
+     * v = rows 4v..4v+3: position, stream A, stream B, bones). Host-order float4 rows, copied at the call. */
+    void (*set_skin)(void* user, const float* pal, u32 pal_rows, const float* vtx, u32 vtx_rows);
+    /* Optional (pc/skin, PS3_PC_SKINPOSE): the same with the matrices in the skinning buffer already (pc_skin.h): pose = a
+     * struct pcr_pose (ps3_pcr.h), read at the call. */
+    void (*set_skin_pose)(void* user, const void* pose, const float* vtx, u32 vtx_rows);
+    /* Optional (small spoons 2, PS3_PC_NP_SKIN): draw_raw with the indexes in a vbuf_create'd buffer (index_count
+     * u32) instead of host memory: the native executor's skinned meshes keep their remapped indexes on the GPU. */
+    void (*draw_raw_ib)(void* user, rsx_topology topology, const struct rsx_be_raw_attr* attrs, u32 nattr,
+                        const void* data, u32 bytes, u32 vertex_count, u32 ib, u32 index_count);
+    /* Optional (drawpath, PS3_PC_DRAWRUN): the next draw of the native executor's material, when nothing was bound since
+     * its previous draw, appended to the backend's open merged run of that material (one indirect-count draw on the
+     * GPU, its constants read by instance). rows / first / count / tail / tail_bytes / total_bytes as
+     * bind_vs_constants_range takes them, gen as vs_constants_gen; the buffers as draw_vbuf_ib_again. It must draw
+     * exactly what vs_constants_gen + bind_vs_constants_range + draw_vbuf_ib_again would, and leave the same state.
+     * 1 = drawn; 0 = nothing done (no open run, anything else changed): the caller draws the normal way. */
+    int (*draw_run_append)(void* user, const void* rows, u32 first, u32 count, const void* tail, u32 tail_bytes,
+                           u32 total_bytes, u32 gen, u32 vbuf, u32 vertex_count, u32 stride, u32 ibuf, u32 index_count);
+    /* Optional (native/shadow, [shcache]): depth target `depth`'s top-left gets the R32F texture `tex` (a
+     * depth_snapshot of it from an earlier frame) back as its depth, at this point in the stream: the far shadow
+     * cascade's kept map under the casters a reused frame still draws. 0 = done.
+     * (pc/gpu) tex | 0x80000000: the nearer of the two depths stays, texel by texel (the target's own content is kept
+     * where it is nearer); -1 when the backend has no pass for that. */
+    int (*depth_restore)(void* user, u32 depth, u32 tex);
+    /* Optional (city, PS3_PC_CITY): draw the city registry's objects of the pass that is bound now (targets, viewport,
+     * scissor, stencil reference, depth bias, clamp), now: no draw has to follow (rsx_city_mark.inc). What the
+     * engine bound stays bound. */
+    void (*city_draw)(void* user, const struct city_cull_view* v);
+    /* city_learn: the draw made last is one the registry wants to know the material of (its number, the pass): the backend
+     * hands what is bound to pc_city_learned. city_stale: a texture's entry got another picture or left the engine's cache
+     * without a release; with bit 31 (PS3_PC_CITY_KEEP) the same bytes are shown with another picture from now on (a texture
+     * pack, HD textures), ~0: any of them. city_holds (any thread): 1 = a registered material draws with this texture. */
+    void (*city_learn)(void* user, u32 material, u32 pass);
+    void (*city_stale)(void* user, u32 texture);
+    int  (*city_holds)(void* user, u32 texture);
+    /* city_ahead: a material learned without a draw of its own (pc_city.h, AHEAD): what it would bind in units a->mask */
+    void (*city_ahead)(void* user, const struct pc_city_ahead* a, const u32 tex[RSX_BE_MAX_TEXTURES], const rsx_be_sampler_desc samp[RSX_BE_MAX_TEXTURES]);
+    /* Optional (pc_draws, PS3_PC_DRAWS): indexed triangle draws that share everything bound now (pipeline, textures,
+     * fragment constants, dynamic state) and differ in their mesh and vertex constants. For each command in order, for
+     * each of its instances in order, it must draw what bind_vs_constants_range(that instance's rows) +
+     * draw_vbuf_ib_again would. The arrays are read only during the call. */
+    void (*draw_batch)(void* user, const struct rsx_be_batch* b);
+    /* Optional (pc_draws, PS3_PC_DRAWS_SKIN): skinned pieces in batches. out NULL: 1 when draws of this skinning pipeline
+     * can go into a draw_batch now (0: draw them one by one). Else right after set_skin / set_skin_pose: what that call
+     * prepared is taken from "the next draw" into *out, for the batch it will be drawn with (before the next present);
+     * 0: nothing was prepared (the draw is left out, as draw_raw_ib would). */
+    int (*skin_take)(void* user, u32 pipeline, struct rsx_be_skin* out);
+    /* Optional (pc/fx, PS3_PC_FXGPU; both or none): the particle emitters on the GPU (pc_fx.h). fx_run: a struct
+     * pc_fx_packet, read at the call, moves and orders its emitters in this place of the stream; 0 = done. fx_draw: a draw
+     * with the bound state, its vertices, indexes and counts the emitter's parts start .. end - 1 (float4 rows 0, 3, 8, 9, 10
+     * a vertex: `stride`, which must be the bound pipeline's). */
+    int (*fx_run)(void* user, const void* packet);
+    void (*fx_draw)(void* user, u32 handle, u32 start, u32 end, u32 stride);
+    /* Optional (pc/arcs, PS3_PC_ARCS): draw arc record `id` (pc_arcs.h) with everything bound as for draw(). slot[4]: the
+     * layout slots of the position, colour, direction and corner, -1 = the vertex program reads none; nslots of them in
+     * a vertex. The backend makes the vertices itself. NULL: the engine makes them (pc_arcs_eval) and calls draw(). */
+    void (*draw_arcs)(void* user, u32 id, const s8 slot[4], u32 nslots);
+    /* Optional (post). post_caps: once, at the engine's start; makes everything the passes need. 0 = they cannot run
+     * here. post_run: one pass, in order with the draws. */
+    int (*post_caps)(void* user, rsx_be_post_caps* caps);
+    void (*post_run)(void* user, const rsx_be_post* pass);
+    /* Optional (guns, PS3_PC_GUNS). gfx_caps: once, at the engine's start; makes everything the pass needs. 0 = it cannot run here.
+     * gfx_run: one pass, in order with the draws. */
+    int (*gfx_caps)(void* user);
+    void (*gfx_run)(void* user, const rsx_be_gfx* pass);
+    /* Optional (GitHub #194, rsx_steps.inc). color_target_copy: dst's picture becomes src's, in order with the draws; both
+     * of one format and size. rt_steps_wanted: 1 = this card should get an image for each step of a small target. */
+    void (*color_target_copy)(void* user, u32 dst, u32 src);
+    int (*rt_steps_wanted)(void* user);
 } rsx_draw_backend;
+
+/* (pc_draws) a skinned instance: its row in the skinning buffer, and what the motion vectors want of it (id 0: nothing) */
+typedef struct rsx_be_skin { u32 row, pad; u64 id; float org[3]; u32 pad2; } rsx_be_skin;
+/* ... and a skinned command's vertex data as draw_raw_ib takes it: for a draw the batch must record the whole way */
+typedef struct rsx_be_batch_raw { const struct rsx_be_raw_attr* attrs; const void* data; u32 nattr, bytes; } rsx_be_batch_raw;
+
+/* (pc_draws) one draw_batch: `pool` holds every instance's vertex-constant rows (16 bytes each): instance j's rows
+ * first .. first + count - 1 stand at pool + 16 * row[j]. A command's instances are inst0 .. inst0 + ninst - 1.
+ * The PS3 compiler puts a program's own literals at the top of the constant memory (c[467] downwards) and the object's
+ * rows at c[256] upwards: read as one range that is ~180 rows a draw, of which ~13 are used. So the rows from
+ * RSX_BE_VSC_HI on (hi_first .. hi_first + hi_count - 1 at `hi`) are given once for the batch. */
+#define RSX_BE_VSC_HI 440u
+typedef struct rsx_be_batch_cmd { u32 vbuf, vertex_count, stride, ibuf, index_count, inst0, ninst; } rsx_be_batch_cmd;
+typedef struct rsx_be_batch {
+    const rsx_be_batch_cmd* cmd; u32 ncmd;
+    const u8* pool; const u32* row;
+    u32 first, count;                                /* below RSX_BE_VSC_HI: each instance's own */
+    const u8* hi; u32 hi_first, hi_count;            /* from RSX_BE_VSC_HI on: every instance's */
+    const void* tail; u32 tail_bytes, total_bytes;   /* as bind_vs_constants_range takes them, one for the batch */
+    u64 tex_sig;                                     /* the bound textures and samplers as one key (equal: the same handles and states) */
+    u32 same_pipe;                                   /* commands of this pipeline from here on, this batch's included (a size hint) */
+    const rsx_be_skin* skin;                         /* a skinning pipeline's batch: one per instance (as `row`); else NULL */
+    const rsx_be_batch_raw* raw;                     /* ... and one per command */
+} rsx_be_batch;
+/* (pc_draws) vbuf_create's caller: the vertex stride of the data it hands over (0: not vertices). A mesh then starts a
+ * whole number of vertices into its buffer block: every mesh of that stride is drawn from one bound buffer. Set and read
+ * on the thread that creates (vbuf_create runs on its caller's). */
+extern u32 g_rsx_vb_stride;
+
+/* (pcr) one layout slot of a draw_raw: `type` RSX_VTX_TYPE_* (1 snorm16, 2 float32, 3 half, 4 unorm8, 5 sint16,
+ * 7 uint8), `size` the components the array holds per vertex (a 3-component 8/16-bit attribute is held as 4,
+ * its w the RSX's default 1), `stride` its bytes per vertex (0: one value for every vertex -- a disabled
+ * attribute's default, float32 x4), `offset` its array's start in the data. Elements in host byte order. */
+typedef struct rsx_be_raw_attr { u8 slot, type, size, pad; u32 stride, offset; } rsx_be_raw_attr;
 
 /* The light pass's constants, as the backend's shader reads them. */
 /* (rsx5) 128 before: the city's light list reached 92 (limits audit) --
  * lights past the bound go unlit. The shader's array is VK_LIGHT_GLSL's l[]. */
-#define RSX_GPU_LIGHT_MAX 512
+/* (render spoons 5, 2026-12-05) 512 -> 1020: flight reached 465 and Ultra 483 (94%). 1020 lights x 64 B + the 80-byte
+ * header = 65,360 B, inside the 64 KB uniform range every desktop GPU gives (the backend sizes the block to the
+ * device's own range and cuts the count to fit); the tile mask's parts follow the count (8 up to 512, 16 above).
+ * PS3_PC_GPU_LIGHT_MAX=<n> (64..1020): the most the pass takes (512 = before). */
+#define RSX_GPU_LIGHT_MAX 1020
 typedef struct {
     float m[16];            /* depth -> camera-relative position: h = u*m[0..3] + v*m[4..7] + z*m[8..11] + m[12..15] */
     float scale;            /* colour multiplier (inFAMOUS 2: 1.6) */
@@ -464,6 +648,10 @@ typedef struct {
 
 /* Register the backend the engine drives. Passing NULL unregisters it. */
 void rsx_draw_engine_set_backend(const rsx_draw_backend* backend);
+/* (M3) the current draw's NV4097 depth bounds (0..1), for a backend with its own depth-bounds test; and whether the
+ * backend has one (it sets this when it makes its device) */
+void rsx_draw_engine_depth_bounds(float out[2]);
+extern int g_rsx_dbounds_native;
 
 /* Is the engine the path this run takes? True when PS3RECOMP_RSX_ENGINE names
  * "dispatch" (or the backend asked for it by default) and a backend has been
@@ -473,6 +661,8 @@ int  rsx_draw_engine_enabled(void);
 /* Called by a backend that wants the engine to be the default path with no
  * environment set. PS3RECOMP_RSX_ENGINE=vtable still turns it off. */
 void rsx_draw_engine_set_default(int on);
+/* [live] which [up] backend hooks have work now (between frames): the split, a temporal upscaler */
+void rsx_draw_engine_set_up(int composite, int temporal);
 
 /* A runner with its own RSX IO map supplies its address resolver before init.
  * NULL restores the toolkit's cellGcm mapping. */
@@ -490,6 +680,10 @@ void rsx_draw_engine_tex_stats(unsigned* entries, unsigned long long* bytes);
 unsigned long long rsx_draw_engine_tex_limit(void);
 void rsx_draw_engine_tex_pressure(unsigned long long limit_bytes);
 void rsx_draw_engine_tex_dropped(unsigned long long* n, unsigned long long* bytes);
+/* (preload) PS3_TEX_RESIDENT: textures that left the cache kept in VRAM by content (rsx_draw_engine.c). The
+ * backend sets their byte budget (from the card's memory; lowered near the driver's budget) and reads what they hold. */
+void rsx_draw_engine_tex_resident_cap(unsigned long long bytes);
+void rsx_draw_engine_tex_resident_stats(unsigned* n, unsigned long long* bytes);
 
 /* One FIFO method, with its subchannel bits still on: the engine masks them
  * out itself, as rsx_live_draw_method (6902-6976) does, because a title whose
@@ -502,6 +696,8 @@ void rsx_draw_engine_burst(u32 method, int incr, const u32* be_words, u32 count)
 
 /* cellGcmSetDisplayBuffer, so the flip can resolve a buffer id to a surface
  * the engine has actually rendered rather than to whatever is bound. */
+/* (glitch064) cellGcmSys, at the take of a pending flip: the display buffer the next present shows */
+void rsx_draw_engine_flip_taken(u32 buffer_id);
 void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
                                         u32 pitch, u32 width, u32 height);
 
@@ -530,12 +726,48 @@ int rsx_draw_engine_gpu_light_dst_dead(int dst_local, u32 dst_offset, u32 pitch)
  * 0x100 bytes, big-endian: matrix at +0x10, scale at +0x98) and light records
  * (0x30 bytes each), as the SPU job would read them this frame. Any thread. */
 void rsx_draw_engine_gpu_light_data(const void* frame_be, const void* lights_be, u32 count);
+/* (preload, shader harvest) The game's own shader file (/all_shaders.xpps, inflated: ps3_fs_game_shaders) indexed
+ * by the engine's program hashes (rsx_eng_harvest.inc), and the shader text of one shader recipe (an eng_xlate blob
+ * out of shaders.xrc) made from its programs by the draw path's own function (eng_make_text). For the backend's
+ * title-screen harvest; any thread. harvest_text: 1 = made, 0 = a program is not in the file, -1 = not makeable. */
+typedef struct rsx_eng_harvest rsx_eng_harvest;
+u32  rsx_eng_xlate_size(void);
+rsx_eng_harvest* rsx_eng_harvest_open(const u8* file, u32 size, u32* out_nfp, u32* out_nvp);
+void rsx_eng_harvest_close(rsx_eng_harvest* hv);
+int  rsx_eng_harvest_canon(const rsx_eng_harvest* hv, void* blob, u32 blob_size);   /* (shader-once) as today's draws record it, in place; 0 = a program is not in the file */
+/* (hitch20) What a kept text is found by: the parts of the recipe the text and the backend's split of it are made from
+ * and the settings of this moment (two hashes). 0 = not a recipe of this build. info: the text's constants, the units of
+ * its framebuffer-fetch form. */
+typedef struct { const char* vs; const char* ps; u32 nconst, fbf; } rsx_eng_ready_text;
+int  rsx_eng_text_key(const void* blob, u32 blob_size, u64 key[2]);
+int  rsx_eng_harvest_text_info(const rsx_eng_harvest* hv, const void* blob, u32 blob_size, int no_fbf,
+                               char* vs, u32 vs_cap, char* ps, u32 ps_cap, char* tmp, rsx_be_render_state* out_rs, u32 info[2]);
+/* the backend's store of the title's texts; the draw thread asks before it makes one. NULL: none */
+extern int (*g_rsx_eng_ready)(const void* blob, u32 blob_size, rsx_eng_ready_text* out);
+extern int g_rsx_eng_ready_check;  /* 1: every text taken is made as well and compared */
+int  rsx_eng_harvest_text(const rsx_eng_harvest* hv, const void* blob, u32 blob_size, int no_fbf,
+                          char* vs, u32 vs_cap, char* ps, u32 ps_cap, char* tmp, rsx_be_render_state* out_rs);
+u32  rsx_eng_xlate_kinds(const void* blob, u32 blob_size);   /* (shader-once) the units a recipe says hold a cube or a volume */
+int  rsx_eng_used_units(void);                              /* PS3_PIPE_USED_UNITS */
 /* PS3RECOMP_ENG_GPU_SSAO=<local offset>: hand the engine the SSAO shader
  * constants for this frame (an opaque block for the backend's ssao_pass, at
  * most 512 bytes) and the full/half sizes. Needs PS3RECOMP_ENG_GPU_LIGHT's
  * input copies. Any thread. */
 void rsx_draw_engine_gpu_ssao_data(const void* consts, u32 bytes, u32 full_w, u32 full_h,
                                    u32 half_w, u32 half_h);
+
+/* (hitch20) What decides the sizes and the number of the engine's own targets, as the settings stand now (the backend
+ * makes the world's targets ahead, vk_img_ahead.inc). Scales in quarter steps, 4 = the guest's size. After the engine's
+ * init; any thread. */
+typedef struct {
+    u32 shadow_kq;         /* the sun-shadow maps (PS3RECOMP_SHADOW_RES) */
+    u32 fx_kq;             /* the 512x288 effects targets (PS3RECOMP_FX_RES); 0 = the list of targets is not the port's own */
+    u32 layer_kq;          /* the soft layer over them; 0 = none */
+    int glow;              /* PS3RECOMP_FX_GLOW: 0 scaled, 1 and 2 the guest's size; -1 = the list is not the port's own */
+    int dof;               /* PS3RECOMP_DOF_RES */
+    int light, ssao;       /* the port's own light and occlusion passes run */
+} rsx_eng_target_facts;
+void rsx_draw_engine_target_facts(rsx_eng_target_facts* f);
 
 /* Present whatever the frame has recorded, for a host that drives the flip
  * itself rather than through the FIFO's 0xE944. */
@@ -548,6 +780,7 @@ void rsx_draw_engine_present_buffer(u32 buffer_id);
 /* Draws that ran the guest's OWN programs in the last presented frame. A draw
  * through the built-in pair is not one of them. */
 u32  rsx_draw_engine_guest_draws(void);
+u32  rsx_draw_engine_draws_now(void);   /* (shader-once) the same of the frame being drawn, so far */
 
 /* The centre pixel of the surface the last flip presented, as A8R8G8B8 --
  * the convention the RSX clear colour arrives in, so a host can compare the

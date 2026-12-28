@@ -149,6 +149,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_vram_gdpa(VkDevice d, const c
         if (!strcmp(name, "vkAllocateMemory")) return (PFN_vkVoidFunction)vk_vram_alloc_pfx;
         if (!strcmp(name, "vkFreeMemory"))     return (PFN_vkVoidFunction)vk_vram_free;
     }
+    if (name) { const PFN_vkVoidFunction f = vk_made_fn(d, name); if (f) return f; }     /* (city-ahead) */
     return pvkGetDeviceProcAddr(d, name);
 }
 
@@ -308,6 +309,61 @@ static void vk_vram_pressure(u64 now)
     }
 }
 
+
+/* ---- (preload) the budget of the textures kept in VRAM by content ---------
+ * The draw engine keeps the textures that leave its cache in VRAM, by content (PS3_TEX_RESIDENT,
+ * rsx_draw_engine.c), so a texture the game streams in again is not decoded and uploaded again. Their budget comes
+ * from the card's memory as the driver reports it (no timing, memory specs-not-gauge-runs): the largest device-local
+ * heap less 1536 MB (the screen targets ~0.45 GB at 1080p, postfx, the live texture cache ~0.3 GB, buffers and
+ * headroom for other programs); a card of 2 GB or less keeps a quarter of it. 8 GB card: 6.5 GB, 4 GB: 2.5 GB,
+ * 2 GB: 512 MB. PS3_TEX_RESIDENT_MB=<n> sets it. Once a second, with VK_EXT_memory_budget: past 85% of the
+ * driver's budget the kept textures give back what is over 80% (the oldest first, never one the scene uses: those
+ * are in the live cache); under 70% the budget grows back. */
+volatile u64 g_vk_city_tex_kb = 131072;     /* (city) pc_city_vk.inc: textures only the static city still has: a quarter of it, 1 GB at most */
+static void vk_vram_city(u64 cap) { const u64 q = cap >> 12; g_vk_city_tex_kb = q > 1048576u ? 1048576u : q; }
+static void vk_vram_resident(u64 now)
+{
+    static int init;
+    static u64 base, cap, last;
+    if (__builtin_expect(!init, 0)) {
+        init = 1;
+        u32 card = vk_vram_device_local_mb();
+        { const char* fv = getenv("PS3_PC_SIZE_VRAM_MB"); if (fv && atoi(fv) > 0) card = (u32)atoi(fv); }   /* the small side's test */
+        long mb = card > 2048u ? (long)card - 1536 : card ? (long)card / 4 : 512;
+        VkPhysicalDeviceProperties pp; pvkGetPhysicalDeviceProperties(s_vk.phys, &pp);
+        if (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && mb > 512) mb = 512;   /* its heap is the PC's own RAM */
+        const char* e = getenv("PS3_TEX_RESIDENT_MB");
+        if (e && *e) mb = atol(e);
+        if (mb < 0) mb = 0;
+        base = cap = (u64)mb << 20;
+        rsx_draw_engine_tex_resident_cap(cap); vk_vram_city(cap);
+        fprintf(stderr, "[texres] budget %ld MB (card %u MB: the device-local heap less 1536 MB; PS3_TEX_RESIDENT_MB)\n",
+                mb, card);
+    }
+    if (now - last < 1000000000ull) return;
+    last = now;
+    VkDeviceSize use = 0, bud = 0;
+    if (!base || !vk_vram_budget(&use, &bud) || !bud) return;
+    unsigned n = 0; unsigned long long held = 0;
+    rsx_draw_engine_tex_resident_stats(&n, &held);
+    u64 want = cap;
+    if ((double)use > (double)bud * 0.85) {
+        const u64 over = use - (u64)((double)bud * 0.80);
+        want = held > over ? held - over : 0;
+    } else if ((double)use < (double)bud * 0.70 && cap < base) {
+        want = cap + (u64)((double)bud * 0.75) - use;
+        if (want > base) want = base;
+    }
+    if (want != cap) {
+        if (want < cap)
+            fprintf(stderr, "[texres] %llu MB in use of a %llu MB budget: kept textures down to %llu MB (held %llu MB)\n",
+                    (unsigned long long)(use >> 20), (unsigned long long)(bud >> 20), (unsigned long long)(want >> 20),
+                    held >> 20);
+        cap = want;
+        rsx_draw_engine_tex_resident_cap(cap); vk_vram_city(cap);
+    }
+}
+
 /* Once a frame, at the present (the RSX thread). */
 static void vk_vram_frame(void)
 {
@@ -318,6 +374,7 @@ static void vk_vram_frame(void)
     }
     if (!s_vk.device) return;
     const u64 now = ps3_ft_now();
+    vk_vram_resident(now);                    /* (preload) the kept textures' budget */
     if (now < s_vram.next_ns) return;
     const int first = s_vram.next_ns == 0;
     s_vram.next_ns = now + (u64)(s_vram.log_s > 0 ? s_vram.log_s : 1) * 1000000000ull;

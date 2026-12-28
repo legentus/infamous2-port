@@ -17,6 +17,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sched.h>
+#include <time.h>
 #include "spu_context.h"
 #include "spu_helpers.h"
 #include "rsx_draw_engine.h"
@@ -25,6 +27,19 @@
 extern uint8_t* vm_base;
 static const uint8_t* ssao_guest(uint32_t ea, uint32_t size, void* u) { (void)u; (void)size; return vm_base + ea; }
 static uint32_t ls32t(const spu_context* c, uint32_t a) { const uint8_t* p = c->ls + (a & 0x3FFFFu); return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+
+/* The passes' constants from their table in guest memory, to the engine. (g_wws_226_passes: also for the whole job
+ * as PC code, engine native_jobs/job219.c) */
+extern void (*volatile g_wws_226_passes)(const uint8_t* table_be, int npass);
+static void ssao_tap_passes(const uint8_t* table, int npass)
+{
+    const uint8_t* pass[8];
+    if (npass < 5 || npass > 8) return;
+    for (int k = 0; k < npass; k++) pass[k] = table + 128u * k;
+    SsaoGpuConsts c; SsaoJobInfo info;
+    if (ssao_consts_from_passes(pass, npass, 0, ssao_guest, 0, &c, &info) == 0)
+        rsx_draw_engine_gpu_ssao_data(&c, (uint32_t)sizeof c, c.dims[0], c.dims[1], c.dims[2], c.dims[3]);
+}
 
 /* LS 0x6500..: the job's header copy (h0..h3, pass count at +8, pass table EA
  * at +0xC), fetched by 0x45C8 on every step. Tap on the first step of a frame. */
@@ -35,11 +50,7 @@ static void ssao_tap_frame(spu_context* ctx)
     const int npass = h[8] << 8 | h[9];
     if (h[0] == 0xFF || npass < 5 || npass > 8) return;
     if ((h[0] << 8 | h[1]) != 0 || (h[2] << 8 | h[3]) != 0) return;
-    const uint8_t* pass[8];
-    for (int k = 0; k < npass; k++) pass[k] = vm_base + tab + 128u * k;
-    SsaoGpuConsts c; SsaoJobInfo info;
-    if (ssao_consts_from_passes(pass, npass, 0, ssao_guest, 0, &c, &info) == 0)
-        rsx_draw_engine_gpu_ssao_data(&c, (uint32_t)sizeof c, c.dims[0], c.dims[1], c.dims[2], c.dims[3]);
+    ssao_tap_passes(vm_base + tab, npass);
 }
 
 typedef void (*spu_fn)(spu_context*);
@@ -93,6 +104,39 @@ static void add_done(spu_context* ctx, uint32_t k)
     }
 }
 uint64_t g_ssaoskip_steps, g_ssaoskip_tiles, g_ssaoskip_passes;
+/* The other SPUs of a pass spin (0xFFFE, step returns 2, 0x437C calls again) until the instance that took the
+ * pass's tiles completes it. PS3RECOMP_SSAO_SPINLOG=<us>: print every spin longer than that, with the line
+ * state (h0..h3) when it began and ended. PS3RECOMP_SSAO_SPIN_YIELD=<n>: after n spins in a row, each further
+ * spin yields the host thread (sched_yield; 0 = never, the default) so a preempted holder gets a CPU. */
+static _Thread_local uint64_t t_spin0; static _Thread_local unsigned t_spins; static _Thread_local uint16_t t_h0[4];
+static int s_spinlog = -1, s_spinyield;
+static uint64_t ssao_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static void line_state(spu_context* ctx, uint16_t h[4])
+{
+    const uint32_t ea = ls32(ctx, 0x6420), st = ST_LINE_LS + (ea & 0x78);
+    for (int i = 0; i < 4; i++) h[i] = (uint16_t)ls16(ctx, st + 2u * (uint32_t)i);
+}
+static void spin_note(spu_context* ctx, int spinning)
+{
+    if (__builtin_expect(s_spinlog < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_SSAO_SPINLOG"); s_spinlog = e ? atoi(e) : 0;
+        e = getenv("PS3RECOMP_SSAO_SPIN_YIELD"); s_spinyield = e ? atoi(e) : 0;
+    }
+    if (spinning) {
+        if (t_spins++ == 0) { if (s_spinlog) { t_spin0 = ssao_now_ns(); line_state(ctx, t_h0); } }
+        else if (s_spinyield && t_spins > (unsigned)s_spinyield) sched_yield();
+        return;
+    }
+    if (t_spins && s_spinlog) {
+        const uint64_t us = (ssao_now_ns() - t_spin0) / 1000u;
+        if (us >= (uint64_t)s_spinlog) {
+            uint16_t h1[4]; line_state(ctx, h1);
+            fprintf(stderr, "[gpu ssao] spu %u spun %llu us (%u spins): line %04X %04X %04X %04X -> %04X %04X %04X %04X\n",
+                    (unsigned)ctx->spu_id, (unsigned long long)us, t_spins, t_h0[0], t_h0[1], t_h0[2], t_h0[3], h1[0], h1[1], h1[2], h1[3]);
+        }
+    }
+    t_spins = 0;
+}
 /* 0x5258's contract: 0 = iterator finished, 2 = pass handed out but other jobs
  * still hold tiles (call again); 1 (callback yield) cannot happen here. */
 static uint32_t ssao_skip_step(spu_context* ctx, u128 param)
@@ -104,11 +148,15 @@ static uint32_t ssao_skip_step(spu_context* ctx, u128 param)
     for (;;) {
         lcall(ctx, SJ(00004A50), 0x532C);
         const uint32_t t = ctx->gpr[3]._u32[0] & 0xFFFFu;
-        if (t == 0xFFFEu) return 2;
+        if (t == 0xFFFEu) { spin_note(ctx, 1); return 2; }
+        spin_note(ctx, 0);
         if (t == 0xFFFFu) return 0;
         const uint32_t n = 1 + grab_rest(ctx);          /* tiles t .. t+n-1 are ours */
         if (n > 1) add_done(ctx, n - 1);
-        lcall(ctx, SJ(000046D0), 0x5748);               /* last one: label, next pass */
+        { const uint64_t h0 = s_spinlog > 0 ? ssao_now_ns() : 0;
+          lcall(ctx, SJ(000046D0), 0x5748);             /* last one: label, next pass */
+          if (s_spinlog > 0) { const uint64_t us = (ssao_now_ns() - h0) / 1000u;
+              if (us >= (uint64_t)s_spinlog) fprintf(stderr, "[gpu ssao] spu %u: the pass completion took %llu us\n", (unsigned)ctx->spu_id, (unsigned long long)us); } }
         __atomic_add_fetch(&g_ssaoskip_tiles, n, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_ssaoskip_passes, 1, __ATOMIC_RELAXED);
     }
@@ -165,5 +213,6 @@ void infamous2_gpu_ssao_install(void)
         fprintf(stderr, "[gpu ssao] image %d at 0x4330 is not the SSAO job's walk; SPU SSAO kept\n", SSAO_JOB_IMAGE);
         return;
     }
+    g_wws_226_passes = ssao_tap_passes;
     fprintf(stderr, "[gpu ssao] SSAO job's tile work replaced (image %d, LS 0x4330); AO on the GPU\n", SSAO_JOB_IMAGE);
 }

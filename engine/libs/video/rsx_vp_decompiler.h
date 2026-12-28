@@ -65,6 +65,7 @@ typedef struct rsx_vp_const_usage {
 } rsx_vp_const_usage;
 int rsx_vp_analyze_constants(const u8* ucode, u32 max_bytes,
                              rsx_vp_const_usage* usage);
+int rsx_vp_const_mask(const u8* ucode, u32 max_bytes, u64 mask[8]);   /* (pc_draws) */
 
 /* The VP slot the next program decompiled starts at (NV4097 transform
  * program start). Branch targets are absolute slots; this makes them relative
@@ -105,6 +106,9 @@ int rsx_vp_decompile_compact_ex(
  * gets 0.5 and never clips. Returns 0 (nothing to do when ops is 0), or -1
  * when the text is not in the decompiler's form or does not fit in cap. */
 int rsx_vp_apply_user_clip(char* hlsl, size_t cap, u32 ops);
+/* (m4, PS3_PC_GPUSKIN) the skinning twin of a decompiled program (key: pcr_skin.key, include/ps3emu/ps3_pcr.h);
+ * 1 = rewritten, -1 = the text is not in the expected form or does not fit. */
+int rsx_vp_apply_skin(char* hlsl, size_t cap, u32 key);
 
 /* Mnemonics for the vector / scalar opcode fields ("?" if unknown). */
 const char* rsx_vp_vec_name(u32 op);
