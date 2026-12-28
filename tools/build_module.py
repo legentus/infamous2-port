@@ -24,11 +24,19 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IS_WIN = os.name == "nt"
 MODULE_FILE = {"windows": "Infamous2Game.dll", "linux": "libInfamous2Game.so"}
+# (cpu-compat, 2026-11-30) --isa v2: the module for processors without AVX2/FMA3 (x86-64-v2: SSE4.2, POPCNT),
+# a second file beside the default one; the engine picks by cpuid (engine/include/ps3emu/ps3_cpu.h).
+MODULE_FILE_V2 = {"windows": "Infamous2Game_v2.dll", "linux": "libInfamous2Game_v2.so"}
+# Native SPU rewrites that cannot be built without AVX2/FMA3: left out of the v2 module, where their hooks run the
+# lifted job (same results, slower). (cpu-compat 2, 2026-12-02) none now: edge223_native, job216_lift_native,
+# job218_native and native_218 build for v2 through natives/spu/nat_v2.h (SIMDe's 256-bit forms, the exact RZ fma).
+V3_ONLY_NATIVES = set()
 
 
 def die(msg):
@@ -74,10 +82,10 @@ def find_llvm(host, llvm):
 
 
 # ---- the translation units ------------------------------------------------------------------
-def sources(port, tk, host):
+def sources(port, tk, host, isa="v3"):
     """[(group, path)]: ppu = lifted EBOOT + firmware PPU code (C++), spu = lifted SPU images,
-    firmware SPU code, the rewrites, the registrations, spu_dispatch_mt.c (C), mod = the module's
-    own side of the interface (C)."""
+    firmware SPU code, the rewrites, the registrations, spu_dispatch_mt.c (C), pc = the game's functions
+    written as PC code (C++), mod = the module's own side of the interface (C)."""
     out = []
     for f in sorted(glob.glob(os.path.join(port, "recompiled", "*.cpp")) + glob.glob(os.path.join(port, "recompiled", "*.c"))):
         out.append(("ppu", f))
@@ -85,6 +93,9 @@ def sources(port, tk, host):
         out.append(("ppu", f))
     spu = os.path.join(port, "spu")
     for f in sorted(glob.glob(os.path.join(spu, "*", "spu_recomp.c"))):
+        d = os.path.basename(os.path.dirname(f))
+        if isa == "v2" and d.startswith("zz_native_") and d[len("zz_native_"):] in V3_ONLY_NATIVES:
+            continue
         out.append(("spu", f))
     for g in ("spu_workloads.c", "spu_jobs.c", "jobmods_register.c", "datamods_register.c",
               "relocmods_register.c", "taskset_policy_bytes.c"):
@@ -94,12 +105,17 @@ def sources(port, tk, host):
                     glob.glob(os.path.join(port, "lle_spu", "*_spu_register.c"))):
         out.append(("spu", f))
     out.append(("spu", os.path.join(tk, "runtime", "spu", "spu_dispatch_mt.c")))
+    # the game's main-thread functions written as PC code (natives/main, 2026-12-16), for the hook slots [main1] of cheats/hooks.txt
+    for f in sorted(glob.glob(os.path.join(ROOT, "natives", "main", "*.cpp"))):
+        out.append(("pc", f))
     gm = os.path.join(tk, "runtime", "game_module")
     out.append(("mod", os.path.join(gm, "ps3_module_data.c")))
     out.append(("mod", os.path.join(gm, "ps3_module_layout.c")))
     if host == "windows":
         out.append(("mod", os.path.join(gm, "ps3_module_crt_win.c")))
         out.append(("mod", os.path.join(gm, "ps3_module_imports.c")))
+    elif os.path.isfile(os.path.join(gm, "ps3_module_slots_linux.c")):   # the import slots (ps3_module_direct.h)
+        out.append(("mod", os.path.join(gm, "ps3_module_slots_linux.c")))
     if not any(g == "ppu" and "recompiled" in p for g, p in out):
         die("no lifted code in %s (recompiled/*.cpp): run the lift first (tools/rebuild_win.py)" % port)
     return out
@@ -137,18 +153,20 @@ def win_flags(group, port, tk, a):
         pre = ["/X", "-I" + shim, "/FI" + os.path.join(shim, "slim_prelude.h")]
     common = ["-Wall", "-Wextra", "-Wno-unused-parameter", "-fno-strict-aliasing", "-fwrapv"]
     defs = ["-DPS3RECOMP_RSX_VULKAN", "-DSDL_MAIN_HANDLED", "-DPS3_GAME_MODULE=1"]
-    if group == "ppu" and not a.no_direct:
+    if group in ("ppu", "pc") and not a.no_direct:
         pre = pre + ["/FI" + eng("runtime", "game_module", "ps3_module_direct.h")]
-    if group == "ppu":
+    if group in ("ppu", "pc"):
         f = ["/DWIN32", "/D_WINDOWS", "/EHsc", "/O2", "/Ob2", "/DNDEBUG", "-std:c++20", "-MD"] + common
-        f += ["/w", "/bigobj", "/clang:-ffp-contract=off"] + [x for x in a.lift_opt.split(";") if x]
+        f += quiet(a, "/w") + ["/bigobj", "/clang:-ffp-contract=off"] + [x for x in a.lift_opt.split(";") if x]
+        if group == "pc":                  # no C++ library in the module: destructors need no unwind tables
+            f.append("/EHs-c-")
     else:
         f = ["/DWIN32", "/D_WINDOWS", "/O2", "/Ob2", "/DNDEBUG", "/std:c17", "-MD"] + common
-        f += ["-O2", "/clang:-ffp-contract=off"] + [x for x in a.spu_arch.split(";") if x] + ["/w"]
+        f += ["-O2", "/clang:-ffp-contract=off"] + [x for x in a.spu_arch.split(";") if x] + quiet(a, "/w")
         defs += ["-DSPU_USE_DISPATCH_MT"]
         if group == "mod":
             defs += ['-DPS3_MODULE_KIT="%s"' % a.kit]
-    f += pgo_flags(a, "windows")
+    f += pgo_flags(a, "windows") if a.pgo else static_flags(a, group)
     if a.xdata:
         pre = pre + ["/FI" + a.xdata]
         defs += ["-DPS3_MODULE_DATA_IMPORT=1"]
@@ -172,16 +190,20 @@ def linux_flags(group, port, tk, a, src=""):
     common = ["-Wall", "-Wextra", "-Wno-unused-parameter", "-fno-strict-aliasing", "-fwrapv",
               "-fPIC", "-fvisibility=hidden", "-fno-plt"] + tls
     defs = ["-DPS3RECOMP_RSX_VULKAN", "-DSDL_MAIN_HANDLED", "-DPS3_GAME_MODULE=1"]
-    if group == "ppu":
-        f = ["-x", "c++", "-std=gnu++20", "-O2", "-DNDEBUG"] + common + ["-w", "-ffp-contract=off"]
-        f += [x for x in a.lift_opt.split(";") if x]
+    if group in ("ppu", "pc"):
+        f = ["-x", "c++", "-std=gnu++20", "-O2", "-DNDEBUG"] + common + quiet(a, "-w") + ["-ffp-contract=off"]
+        f += [x for x in a.lift_opt.split(";") if x] + (["-fno-exceptions"] if group == "pc" else [])
+        # the import slots, as on Windows (2026-12-07): the same IR, so the Windows-trained module profile matches
+        direct = eng("runtime", "game_module", "ps3_module_direct.h")
+        if not getattr(a, "no_direct", False) and os.path.isfile(os.path.join(eng("runtime", "game_module"), "ps3_module_slots_linux.c")):
+            f = ["-include", direct] + f
     else:
         f = ["-x", "c", "-std=gnu17", "-O2", "-DNDEBUG"] + common + ["-O2", "-ffp-contract=off"]
-        f += [x for x in a.spu_arch.split(";") if x] + ["-w"]
+        f += [x for x in a.spu_arch.split(";") if x] + quiet(a, "-w")
         defs += ["-DSPU_USE_DISPATCH_MT"]
         if group == "mod":
             defs += ['-DPS3_MODULE_KIT="%s"' % a.kit]
-    f += pgo_flags(a, "linux")
+    f += pgo_flags(a, "linux") if a.pgo else static_flags(a, group)
     if getattr(a, "xdata", None):
         f = ["-include", a.xdata] + f
         defs += ["-DPS3_MODULE_DATA_IMPORT=1"]
@@ -218,6 +240,20 @@ def xdata_header(tk, out):
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
     return path
+
+
+def quiet(a, flag):
+    """The lifted code's "no warnings" flag. A build with a trained profile keeps one kind on (2026-12-07): IR PGO's
+    "hash mismatch" (-Wbackend-plugin), the function whose code changed since the training. With /w it was hidden and
+    rebuild_win.py's pgo_mismatch_summary said "every compiled function matched" even when one had not."""
+    return ["-Wno-everything", "-Wbackend-plugin"] if str(getattr(a, "pgo", "")).startswith("use:") else [flag]
+
+
+def static_flags(a, group):
+    """Static PGO (tools/static_pgo.py): the compile flags a lift with static guidance names in
+    recompiled/static_pgo.json (loop-hot call sites inlined with the -O3 budget), for the lifted code
+    (ppu, spu groups); none with a trained profile (--pgo) or for a lift without the file."""
+    return list(getattr(a, "static", None) or []) if group in ("ppu", "spu") else []
 
 
 def pgo_flags(a, host):
@@ -349,11 +385,65 @@ def compile_one(cc, flags, src, obj, host, key, verbose):
             os.remove(obj)
         except OSError:
             pass
-        return src, dt, p.returncode, (p.stdout + p.stderr)[-6000:], cmd
+        said = p.stdout + p.stderr   # (a crash says why first, then a long list of addresses)
+        return src, dt, p.returncode, said if len(said) <= 6000 else said[:1000] + "\n ...\n" + said[-5000:], cmd
     deps = read_deps(dep) or [src]
     with open(obj + ".dep.json", "w", encoding="utf-8") as f:
         json.dump({"key": key, "deps": [[rel_root(d), stamp(d)] for d in deps if stamp(d)]}, f)
     return src, dt, 0, (p.stdout + p.stderr)[-200000:], cmd
+
+
+# What clang (or Windows about clang) says when there was no memory for it. A page file that is small or cannot grow
+# ends a compile long before the memory itself is used up: 0x5AF = Windows error 1455, 0xC0000017 / 0xC000012D the same
+# as an exit code; -9 / 137: ended by Linux for the memory it took.
+NO_MEMORY = ("out of memory", "paging file is too small", "(0x5af)", "bad_alloc", "bad allocation", "cannot allocate memory")
+NO_MEMORY_RC = (0xC0000017, 0xC000012D, -1073741801, -1073741523, -9, 137)
+
+
+def ran_out(rc, msg):
+    return rc != 0 and (rc in NO_MEMORY_RC or any(s in msg.lower() for s in NO_MEMORY))
+
+
+def crashed(rc, msg):
+    """the compiler itself fell over: mostly for memory too, though it does not always get to say so"""
+    return rc != 0 and "frontend command failed due to signal" in msg
+
+
+class Slots:
+    """How many compiles run at once. One that found no memory gives its slot back for good and starts again when
+    another has ended, so the build gets slower instead of stopping; the last try of a file runs alone. A crash of the
+    compiler gets two more tries."""
+    TRIES = 6
+
+    def __init__(self, n):
+        self.cv, self.allowed, self.running, self.stop = threading.Condition(), max(1, n), 0, False
+
+    def run(self, fn, name):
+        for left in range(self.TRIES - 1, -1, -1):
+            with self.cv:
+                self.cv.wait_for(lambda: self.stop or self.running < (self.allowed if left else 1))
+                if self.stop:
+                    return None
+                self.running += 1
+            r = None
+            try:
+                r = fn()
+            finally:
+                with self.cv:
+                    self.running -= 1
+                    again = r is not None and left > 0 and (ran_out(r[2], r[3]) or (left > self.TRIES - 3 and crashed(r[2], r[3])))
+                    if again:
+                        self.allowed = max(1, min(self.allowed, self.running + 1) - 1) if self.running else 1
+                        print(f"  not enough free memory (or a crash) at {name}: it is compiled again, {self.allowed} at once from now on", flush=True)
+                    self.cv.notify_all()
+            if not again:
+                return r
+            time.sleep(1)
+
+    def end(self):
+        with self.cv:
+            self.stop = True
+            self.cv.notify_all()
 
 
 def main():
@@ -373,6 +463,10 @@ def main():
     ap.add_argument("--compile-only", action="store_true")
     ap.add_argument("--no-direct", action="store_true", help="every engine call through the import stubs (A/B)")
     ap.add_argument("--data-import", action="store_true", help="measurement build: the module reaches the engine's variables through pointers")
+    ap.add_argument("--isa", default=os.environ.get("PORT_MODULE_ISA") or "auto", choices=("auto", "v3", "v2"),
+                    help="v3 = AVX2/FMA3 (%s, the default), v2 = no AVX (%s, for older processors); auto = what "
+                         "this PC's processor runs (the engine beside --dll-dir answers; v3 when it cannot)"
+                         % (MODULE_FILE["windows"], MODULE_FILE_V2["windows"]))
     ap.add_argument("--only", help="compile only the units whose path holds one of these (comma list); implies --compile-only")
     a = ap.parse_args()
     a.port, a.engine = os.path.abspath(a.port), os.path.abspath(a.engine)
@@ -383,7 +477,19 @@ def main():
     else:
         a.lift_opt = os.environ.get("PORT_LIFT_OPT", "-O2;-march=x86-64-v3;-fno-stack-protector")
         a.spu_arch = os.environ.get("PORT_SPU_ARCH", "-march=x86-64-v3;-fno-stack-protector;-DSPU_LS_FASTPATH=1;-DSPU_FLOAT_RZ_ONLY=1")
+    if a.isa == "auto":
+        a.isa = host_isa(a.host, a.dll_dir or out)
+    if a.isa == "v2":
+        # the same flags, the ISA swapped; a PORT_LIFT_OPT / PORT_SPU_ARCH override gets the same swap
+        sw = (lambda f: f.replace("/arch:AVX2", "/clang:-march=x86-64-v2")) if a.host == "windows" else              (lambda f: f.replace("-march=x86-64-v3", "-march=x86-64-v2"))
+        a.lift_opt, a.spu_arch = sw(a.lift_opt), sw(a.spu_arch)
+        if "x86-64-v2" not in a.lift_opt or "x86-64-v2" not in a.spu_arch:
+            die("--isa v2: PORT_LIFT_OPT / PORT_SPU_ARCH name no ISA to swap (%s | %s)" % (a.lift_opt, a.spu_arch))
+        out = out + "-v2"   # its own objects: a v3 and a v2 build never rebuild each other
     a.kit = kit_version(a.engine)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from static_pgo import compile_flags as static_compile_flags
+    a.static = [] if a.pgo else static_compile_flags(a.port)
     a.xdata = xdata_header(a.engine, out) if a.data_import else None
     cc, ld, bindir = find_llvm(a.host, a.llvm)
     env_msvc = None
@@ -398,7 +504,7 @@ def main():
             os.environ.pop(k, None)
     if env_msvc:
         os.environ.clear(); os.environ.update(env_msvc)
-    tus = sources(a.port, a.engine, a.host)
+    tus = sources(a.port, a.engine, a.host, a.isa)
     if a.only:
         keys = [k for k in a.only.split(",") if k]
         tus = [t for t in tus if any(k in t[1].replace("\\", "/") for k in keys)]
@@ -415,15 +521,19 @@ def main():
     todo.sort(key=lambda w: -os.path.getsize(w[1]))     # the big lifted chunks first
     print(f"[module] {len(work)} translation units, {len(todo)} to compile, {a.jobs} at once "
           f"({os.path.basename(cc)}, {a.host}{', MSVC headers' if a.msvc_env else (', shim headers' if a.host == 'windows' else '')}"
-          f"{', PGO ' + a.pgo.split(':')[0] if a.pgo else ''}; kit {a.kit})", flush=True)
+          f"{', PGO ' + a.pgo.split(':')[0] if a.pgo else (', static PGO' if a.static else '')}; kit {a.kit}; x86-64-{a.isa})", flush=True)
     t0 = time.time()
     failed = []
     os.makedirs(out, exist_ok=True)
     clog = open(os.path.join(out, "compile.log"), "w", encoding="utf-8", errors="replace")   # every unit's output (PGO notes)
+    slots = Slots(a.jobs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
-        futs = [ex.submit(compile_one, cc, w[3], w[1], w[2], a.host, w[4], a.verbose) for w in todo]
-        done = 0
+        futs = [ex.submit(slots.run, lambda w=w: compile_one(cc, w[3], w[1], w[2], a.host, w[4], a.verbose),
+                          os.path.basename(w[1])) for w in todo]
+        done, said = 0, 0.0
         for fu in concurrent.futures.as_completed(futs):
+            if fu.cancelled() or fu.result() is None:   # (not started any more: another file failed)
+                continue
             src, dt, rc, msg, cmd = fu.result()
             done += 1
             clog.write(f"$ {src} ({dt:.1f}s, exit {rc})\n{msg}\n")
@@ -432,9 +542,11 @@ def main():
                 failed.append(src)
                 print(f"  FAILED {name} (exit {rc}):\n{msg}\n  command: {' '.join(cmd)}", flush=True)
                 if not a.keep_going:
+                    slots.end()
                     for f in futs:
                         f.cancel()
-            elif dt > 20 or a.verbose:
+            elif dt > 20 or a.verbose or time.time() - said >= 1.0:   # (the count that Setup shows: rebuild_win.py heartbeat)
+                said = time.time()
                 print(f"  [{done}/{len(todo)}] {name} {dt:.0f}s" + (("\n" + msg[-2000:]) if a.verbose and msg else ""), flush=True)
     tc = time.time() - t0
     clog.close()
@@ -445,7 +557,7 @@ def main():
         return
     # ---- link ----
     objs = [w[2] for w in work]
-    dst = os.path.join(os.path.abspath(a.dll_dir or out), MODULE_FILE[a.host])
+    dst = os.path.join(os.path.abspath(a.dll_dir or out), (MODULE_FILE_V2 if a.isa == "v2" else MODULE_FILE)[a.host])
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     rsp = os.path.join(out, "link.rsp")
     t1 = time.time()
@@ -465,8 +577,10 @@ def main():
                 "--icf=all", "-soname", MODULE_FILE["linux"]]
         if a.pgo == "gen":
             args += pgo_runtime_linux(bindir)
+        # GNU response-file quoting (GitHub #92): a path with a space (a port folder named "inFAMOUS 2 port") split
+        # into two arguments unquoted; inside double quotes only \ and " need escaping
         with open(rsp, "w", encoding="utf-8") as f:
-            f.write("\n".join(args + objs))
+            f.write("\n".join('"%s"' % x.replace("\\", "\\\\").replace('"', '\\"') for x in args + objs))
         cmd = [ld] + (["-flavor", "gnu"] if os.path.basename(ld).lower().startswith("lld") and not os.path.basename(ld).lower().startswith("ld.lld") else []) + ["@" + rsp]
     p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     tl = time.time() - t1
@@ -478,10 +592,52 @@ def main():
     mb = os.path.getsize(dst) / 1048576
     print(f"[module] linked {dst} ({mb:.1f} MB) in {tl:.1f}s; total {time.time() - t0:.1f}s", flush=True)
     with open(os.path.join(out, "module.json"), "w", encoding="utf-8") as f:
-        json.dump({"file": dst, "kit": a.kit, "host": a.host, "pgo": a.pgo, "msvc_env": a.msvc_env,
+        json.dump({"file": dst, "kit": a.kit, "host": a.host, "isa": a.isa, "pgo": a.pgo, "static_pgo": bool(a.static), "msvc_env": a.msvc_env,
                    "compiler": cc, "units": len(work), "compiled": len(todo), "compile_s": round(tc, 1),
                    "link_s": round(tl, 1), "MB": round(mb, 2), "built": time.strftime("%Y-%m-%d %H:%M:%S")},
                   f, indent=1)
+
+
+def host_isa(host, engine_dir):
+    """--isa auto: v2 when this PC's processor has no AVX2/FMA3, else v3. The engine exe beside the module
+    answers (PS3_CPU_QUERY=1: the same cpuid check it starts with, engine/runtime/module/ps3_cpu_check.c);
+    without one that answers (an engine from before the check, none built yet), v3, as before."""
+    exe = os.path.join(engine_dir, "Infamous2Recomp.exe" if host == "windows" else "Infamous2Recomp")
+    if (host == "windows") != IS_WIN or not os.path.isfile(exe):
+        return "v3"
+    try:
+        r = subprocess.run([exe], env=dict(os.environ, PS3_CPU_QUERY="1", PS3_NO_MSGBOX="1"),
+                           capture_output=True, text=True, errors="replace", timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return cpu_isa_direct()
+    lines = (r.stdout or "").splitlines()
+    if r.returncode == 0 and lines and lines[0].strip() in ("x86-64-v1", "x86-64-v2", "x86-64-v3"):
+        isa = "v3" if lines[0].strip() == "x86-64-v3" else "v2"
+        if isa == "v2":
+            print("[module] this processor (%s) has no %s: building the x86-64-v2 module"
+                  % (lines[1].strip() if len(lines) > 1 else "?", lines[2].strip() if len(lines) > 2 else "AVX2"), flush=True)
+        return isa
+    return cpu_isa_direct()
+
+
+def cpu_isa_direct():
+    """The processor asked directly when the engine can't answer (no engine yet, an antivirus holding the new exe, a
+    missing library beside it): v2 without AVX2, else v3. A wrong v3 here would make the engine ask for Setup again."""
+    try:
+        if IS_WIN:
+            import ctypes
+            f = ctypes.windll.kernel32.IsProcessorFeaturePresent
+            return "v3" if f(40) else ("v2" if f(38) else "v3")   # 40 AVX2, 38 SSE4.2; neither reported: assume v3 as before
+        flags = ""
+        with open("/proc/cpuinfo") as fh:
+            for ln in fh:
+                if ln.startswith("flags"):
+                    flags = ln.split(":", 1)[1].split(); break
+        if flags:
+            return "v3" if all(x in flags for x in ("avx2", "fma", "bmi2")) else "v2"
+    except Exception:
+        pass
+    return "v3"
 
 
 def kernel32_implib(ld, flavor, out):

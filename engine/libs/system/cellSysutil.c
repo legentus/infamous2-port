@@ -7,6 +7,8 @@
 
 #include "cellSysutil.h"
 #include "ps3emu/guest_call.h"
+#include "ps3emu/ps3_host_exit.h"   /* ps3_host_end */
+#include "ps3emu/ps3_stopped.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,6 +81,15 @@ void cellSysutilQueueEvent(int slot, uint32_t status, uint32_t param)
     s_event_queue[s_event_tail].status = status;
     s_event_queue[s_event_tail].param  = param;
     s_event_tail = next;
+}
+
+/* A system event goes to every registered slot, as on the console (the OSK's
+ * FINISHED etc.). Guest thread only, like the queue itself. */
+void ps3_sysutil_queue_event_all(uint32_t status, uint32_t param)
+{
+    for (int i = 0; i < CELL_SYSUTIL_MAX_CALLBACKS; i++)
+        if (s_callbacks[i].registered && s_callbacks[i].guest_opd)
+            cellSysutilQueueEvent(i, status, param);
 }
 
 /* Dialog and other one-shot completions carry their own OPD, rather than a
@@ -225,6 +236,9 @@ s32 cellSysutilCheckCallback(void)
     /* A pending PSN terms-of-service answer (cellSysutilNpEula.c) joins the
      * completions, so this same poll runs the title's callback. */
     { extern void ps3_np_eula_tick(void); ps3_np_eula_tick(); }
+    /* The on-screen keyboard's events (cellOskDialog.c): the player finished
+     * or cancelled -> FINISHED / INPUT_CANCELED, delivered on this poll. */
+    { extern void ps3_osk_tick(void); ps3_osk_tick(); }
     drain_guest_completions();
     /* No cellMsgDialog_pump() here: #155 replaced that mechanism with
      * drain_guest_completions() above, deferring a dialog answer to this poll
@@ -687,8 +701,8 @@ s32 cellSysutilIsMeetingApp(void)
  * calls sys_process_exit, which ends the process here (exit()). A title that
  * has not done so within PS3_QUIT_GRACE_MS (default 3000) is ended for it,
  * as the console does: once no save is being written (cellSaveData.c
- * ps3_savedata_busy, waited on for up to 10 s), with stdio flushed and the
- * atexit handlers run, exit(0). 0 is a normal end for the launcher
+ * ps3_savedata_busy, waited on for up to 10 s), with the atexit handlers run
+ * and stdio flushed (ps3_host_end), status 0: a normal end for the launcher
  * (--exit-with-game, the Steam shortcut). Runs on its own thread, so the
  * caller (the main thread, the frame clock) returns at once; a second request
  * is ignored.
@@ -734,13 +748,7 @@ static void* host_quit_thread(void* unused)
     }
     printf("[quit] the game did not exit on its own; ending it (save in flight: %s, waited %d ms) -> exit 0\n",
            ps3_savedata_busy() ? "yes, gave up" : "no", waited);
-    fflush(NULL);
-    exit(ps3_host_exit_status(0));
-#ifdef _WIN32
-    return 0;
-#else
-    return NULL;
-#endif
+    ps3_host_end(0);
 }
 
 static volatile int s_host_quit;
@@ -750,6 +758,8 @@ int ps3_host_quitting(void) { return __atomic_load_n(&s_host_quit, __ATOMIC_ACQU
 void ps3_host_quit(const char* why)
 {
     if (__atomic_exchange_n(&s_host_quit, 1, __ATOMIC_ACQ_REL)) return;
+    ps3_host_quit_limit();                  /* before the first line: a log pipe nobody reads blocks a printf for ever */
+    ps3_stopped_hold(1);                    /* the game shows no more frames while it ends (3 to 5 s): that is no stop to report */
     printf("[quit] requested (%s)\n", why ? why : "host");
     fflush(stdout);
 #ifdef _WIN32
@@ -759,8 +769,7 @@ void ps3_host_quit(const char* why)
     pthread_t th;
     if (pthread_create(&th, NULL, host_quit_thread, NULL) == 0) { pthread_detach(th); return; }
 #endif
-    fflush(NULL);
-    exit(ps3_host_exit_status(0));
+    ps3_host_end(0);
 }
 
 /* ---------------------------------------------------------------------------

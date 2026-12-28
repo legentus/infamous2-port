@@ -1,7 +1,7 @@
 /*
  * vk_overlay -- the Vulkan backend's in-game overlay: a performance HUD and
  * the PC settings menu, drawn with Dear ImGui (third_party/imgui v1.92.9b:
- * imgui_impl_vulkan + imgui_impl_sdl2) on the swapchain image after the
+ * imgui_impl_vulkan + imgui_impl_sdl3) on the swapchain image after the
  * game's frame is blitted into it. The design and most of the menu follow
  * the Metal backend's ps3_overlay.mm.
  *
@@ -113,6 +113,8 @@ int  vk_overlay_event(const void* sdl_event);
 /* A notice in a corner for a few seconds (any thread). */
 void vk_overlay_notice(const char* text);
 void vk_overlay_notice_for(const char* text, double secs);   /* shown for secs seconds */
+/* (shader064) replaces the newest notice when it starts with `key` (a progress line), else a new one */
+void vk_overlay_notice_update(const char* key, const char* text, double secs);
 
 /* rsx_vulkan_backend.c: the window is full screen (SDL fullscreen, or the capture-friendly borderless one) */
 int vk_backend_window_full(void);
@@ -133,9 +135,14 @@ extern volatile int g_vk_overlay_on_worker;
  * with the menu's "Low-end PC" values for the settings the player has not
  * chosen (vk_overlay_lowend.inc). Returns how many it changed. */
 int  vk_overlay_lowend_auto(unsigned vram_mb, int integrated, const char* gpu_name);
+/* (specs) the decision vk_overlay_lowend_auto made: -1 not asked (headless), 0 standard, 1 low-end */
+int  vk_overlay_lowend_state(void);
 
 /* Window teardown (device alive and idle): frees everything. */
 void vk_overlay_shutdown(void);
+
+/* The settings file again, once main has set the launcher's variables (a start with no arguments, GitHub #121). */
+void vk_overlay_settings_after_start(void);
 
 #ifdef __cplusplus
 }

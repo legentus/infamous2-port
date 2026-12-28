@@ -21,14 +21,44 @@
  * (op 0 of size 0: the job would loop), ALIGN (a record not 4-aligned: the job's quadword loads wrap). */
 #include "cull_core.h"
 #include <stdio.h>
+#include <time.h>
 
 #if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx2,fma,sse4.1,bmi,bmi2,popcnt"))), apply_to = function)
+NJ_TARGET_PUSH
 #endif
 
 extern int g_spu_edge_vp_on;
 
-#define QMAX 384
+/* (deck-merge) deck-perf's "Far shadow detail" (PS3RECOMP_SHADOW_LOD=<k>, live; 1 = the game's, 20 = reduced): the
+ * views' minimum box size^2 (header +0x74, K.y) times k when it is > 0 -- what natives/spu/job210_native.c's
+ * j210_ktweak does to the local store before the lifted walker runs, so this native culls the same way. That
+ * file (the game module) owns the setting's live applier and stores k here; 0 = not set yet: read once. */
+#if !defined(NJ_V2)
+uint32_t g_j210_shadow_lod_k = 0;
+/* (pc/gpu) {a sun cascade's view, the square of the smallest box that can change one of its map's texels (float
+ * bits)}: libs/game/pc_shadow.c sets it every frame; 0 = none left out. Jobs 210 and 208 take the larger of this and
+ * the game's own limit. */
+volatile uint32_t g_psh_cull[3][2];
+psf_view g_psf[2];                      /* (pc/shadow2) pc_shadow_filter.h */
+#else
+extern uint32_t g_j210_shadow_lod_k;
+#endif   /* float bits */
+static float j210_shadow_lod(void)
+{
+    uint32_t u = __atomic_load_n(&g_j210_shadow_lod_k, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(u == 0, 0)) {
+        const char* e = getenv("PS3RECOMP_SHADOW_LOD");
+        float v = e && *e ? (float)atof(e) : 1.0f;
+        if (!(v > 1.0f)) v = 1.0f;
+        uint32_t w, z = 0; memcpy(&w, &v, 4);
+        __atomic_compare_exchange_n(&g_j210_shadow_lod_k, &z, w, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        u = __atomic_load_n(&g_j210_shadow_lod_k, __ATOMIC_ACQUIRE);
+    }
+    float k; memcpy(&k, &u, 4);
+    return k;
+}
+
+#define QMAX 384      /* the PS3's queue: kept in verify mode (the lifted job's refusals) and with PS3_J210_QGROW=0 */
 #ifdef J210_PROFILE
 #include <intrin.h>
 extern unsigned long long g_j210_t[8];
@@ -43,17 +73,42 @@ static const char* const s_reasons[] = { CULL_REASONS_COMMON, "OP", "SKIP0", "AL
 typedef struct { uint32_t ctx0, ctx1, ea; uint16_t size; uint8_t lod; X4 xf; } QE;
 typedef struct { X4 xf; uint32_t ctx0, ctx1, size; uint8_t lod; const uint8_t* p; const uint8_t* lim; } Slot;
 
+/* PS3_LOD_LOG=1 (the title's Detail distance tests, cheats.cpp [lod]): what each view's walks did, a line a second.
+ * A view = the header's +0x3C word (the kicker's view object). The counts are per job on the walker's own state
+ * and go to the shared table under a lock, only with the switch on. */
+typedef struct { uint32_t boxes, culled, lod_near, lod_far; } walk_stat;
+typedef struct {
+    uint32_t view, band5, jobs, declined, why, max_items, max_batches, drop_hdr, drop_list;
+    uint64_t items, boxes, culled, lod_near, lod_far;
+    uint32_t h_lo, h_hi, lim1, l_lo, l_hi, lim2;
+    uint32_t vw[4], h40, k70[4], h80;   /* which view: its object's first words, header +0x40, +0x70 (K), +0x80/+0x81 */
+} lod_view_stat;
+#define LODLOG_VIEWS 24
+static lod_view_stat s_lv[LODLOG_VIEWS];
+static char s_lv_lock;
+static long long s_lv_next;
+static int lodlog_on(void)
+{
+    static int s = -1;
+    if (s < 0) { const char* e = getenv("PS3_LOD_LOG"); s = e && *e == '1'; }
+    return s;
+}
+
 typedef struct J {
     wws_njob* nj;
     uint32_t fallback;
+    walk_stat ws;
     const uint8_t* hdr;
     cull_view V;
     F4 cam;
     uint32_t hscale;
     X4 C;                         /* current transform */
     uint32_t ctx0, ctx1;          /* item base EA, instance EA */
-    QE q[QMAX]; uint32_t qn;
+    float bdiv;                   /* (GitHub #165) > 1: this view's LOD radii divided by it (a sun-shadow view) */
+    QE* q; uint32_t qn, qcap, qpeak;     /* (native/caps) the walk queue: starts at QMAX, doubles when full (PS3_J210_QGROW) */
     Slot slot[2];
+    wws_owned_fn owned; uint32_t okey;   /* the draws the renderer makes by itself (cull_core.h cull_owned_for) */
+    cull_psf psf;                        /* a kept sun-shadow map: which draws it holds already */
     cull_out out;
 } J;
 
@@ -85,15 +140,18 @@ static int lod_in(J* j, uint32_t b, uint32_t lod, F4 c, const X4* X)
     w = FMA_(X->x[2], FSPL(c, 2), w);
     w = FADD(w, X->x[3]);
     F4 d = FSUB(w, j->cam);
-    const uint32_t tw = R32(j->hdr + 0x54 + ((b & 255) << 2));
+    uint32_t tw = R32(j->hdr + 0x54 + ((b & 255) << 2));
     if ((tw & 0x7F800000u) == 0x7F800000u) { j->fallback |= CF_FLOAT; return 0; }
+    if (j->bdiv > 1.0f && (b & 255) < 6u) { float r; memcpy(&r, &tw, 4); r /= j->bdiv; memcpy(&tw, &r, 4); }   /* #165 */
     d = FSET(d, 2, FLANE(FMUL(FSPL(d, 2), F4W(j->hscale, 0, 0, 0)), 0));
     const F4 dist = HSUM3(FMUL(d, d));
     /* |t| >= 2^64: t*t is at least 2^128 on the SPU, above every distance the host computed without overflowing;
      * one that overflowed raised the flag that declines, so dist must be computed: the test on its bits keeps it */
     if ((tw & 0x7F800000u) >= (191u << 23)) return FLANE(dist, 0) != 0xFFFFFFFFu;
     const F4 t = F4W(tw, tw, tw, tw);
-    return GT0(FMUL(t, t), FSPL(dist, 0));
+    const int in = GT0(FMUL(t, t), FSPL(dist, 0));
+    if (in) j->ws.lod_near++; else j->ws.lod_far++;      /* PS3_LOD_LOG: the switches a distance decided */
+    return in;
 }
 
 /* op 19 (0x5258): the center within the radius (+8)? lod_in's distance without the band precondition */
@@ -183,14 +241,33 @@ static int op10_visible(const X4* Cx, F4 camf, const uint8_t* r, uint32_t hdr38,
     return !(behind && (hdr38 & 32));
 }
 #if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx2,fma,sse4.1,bmi,bmi2,popcnt"))), apply_to = function)
+NJ_TARGET_PUSH
 #endif
 
 /* ---- the queue (0x4278 push, 0x5EE8 pop and GET) ------------------------------------------------- */
+/* (native/caps) The PS3's queue held 384 entries (0x4278 refuses a push at count > 383: that subtree is not walked,
+ * its objects are not drawn). Here it doubles when full, up to 64k entries (5 MB); the deepest seen in play was 134.
+ * PS3_J210_QGROW=0, or verify mode (the lifted job's own refusals are compared), keeps the 384. */
+static int qgrow_on(void)
+{
+    static int s = -1;
+    if (s < 0) { const char* e = getenv("PS3_J210_QGROW"); s = !(e && *e == '0'); }
+    return s;
+}
+static int qgrow(J* j)
+{
+    if (!qgrow_on() || j->nj->capture || j->qcap >= 65536u) return 0;
+    QE* q = (QE*)realloc(j->q, sizeof(QE) * (size_t)j->qcap * 2u);
+    if (!q) return 0;
+    j->q = q; j->qcap *= 2u;
+    return 1;
+}
 static inline void push(J* j, uint32_t size, uint32_t ea, uint32_t c0, uint32_t c1, const X4* X, uint32_t lod)
 {
-    if (!size || j->qn > QMAX - 1) return;
+    if (!size) return;
+    if (j->qn >= j->qcap && !qgrow(j)) { __atomic_add_fetch(&g_caps_q210[1], 1u, __ATOMIC_RELAXED); return; }
     QE* e = &j->q[j->qn++];
+    if (j->qn > j->qpeak) j->qpeak = j->qn;
     e->ctx0 = c0; e->ctx1 = c1; e->ea = ea; e->size = (uint16_t)size; e->lod = (uint8_t)lod; e->xf = *X;
 }
 /* pop into slot k: the GET of the child stream (where the job's GET puts it: the stream starts at EA & 15) */
@@ -217,6 +294,8 @@ static int pop(J* j, int k)
 static inline void emit(J* j, const uint8_t* r)
 {
     cull_out* o = &j->out;
+    if (j->owned && j->owned(j->ctx0 + (R16(r + 2) << 4), j->okey)) return;
+    if (j->psf.f && psf_draw(j->psf.f, j->psf.kind, j->ctx0 + (R16(r + 2) << 4), j->ctx1, &j->psf.n)) return;
     if (o->n + 1 > CULL_ITEMS) { cull_close_batch(o, 0, &j->fallback); if (j->fallback) return; }
     o->ib[o->n] = r[1];
     o->iw2[o->n] = j->ctx0 + (R16(r + 2) << 4);
@@ -270,6 +349,7 @@ static void walk(J* j, const uint8_t* root, uint32_t rootlen, const uint8_t* roo
             case 1: case 2: {
                 F4 mn, mx; box_q(r + 4, &mn, &mx);
                 const int vis = PT(0, cull_box(&j->V, mn, mx, &j->C, &j->fallback));
+                j->ws.boxes++; j->ws.culled += !vis;
                 if (op == 1) r += vis ? 12 : 12 + R16(r + 2);
                 else { if (vis) push(j, R16(r + 2), R32(r + 12), j->ctx0, j->ctx1, &j->C, lod); r += 16; }
                 break;
@@ -328,7 +408,7 @@ static void walk(J* j, const uint8_t* root, uint32_t rootlen, const uint8_t* roo
                 M.x[1] = FMA_(Cx->x[2], FSPL(q1, 1), FMA_(Cx->x[1], FSPL(q1, 0), FMUL(Cx->x[0], FSPL(q0, 3))));
                 M.x[2] = FMA_(Cx->x[2], FSPL(q2, 0), FMA_(Cx->x[1], FSPL(q1, 3), FMUL(Cx->x[0], FSPL(q1, 2))));
                 int vis = 1;
-                if (r[1]) { F4 mn, mx; box_q(r + 64, &mn, &mx); vis = PT(1, cull_box(&j->V, mn, mx, &M, &j->fallback)); }
+                if (r[1]) { F4 mn, mx; box_q(r + 64, &mn, &mx); vis = PT(1, cull_box(&j->V, mn, mx, &M, &j->fallback)); j->ws.boxes++; j->ws.culled += !vis; }
                 if (vis) push(j, R16(r + 2), R32(r + 4), R32(r + 8), R32(r + 12), &M, lod);
                 r += 72;
                 break;
@@ -385,11 +465,80 @@ static void walk(J* j, const uint8_t* root, uint32_t rootlen, const uint8_t* roo
 
 static NJ_TLS J* t_j;
 
+/* PS3_LOD_LOG: one job's numbers into its view's row; once a second the rows are printed and cleared. */
+static void lodlog_job(const J* j, const uint8_t* hdr, const cull_cursors* cc, int declined)
+{
+    const uint32_t view = R32(hdr + 0x3C);
+    while (__atomic_test_and_set(&s_lv_lock, __ATOMIC_ACQUIRE)) { }
+    lod_view_stat* v = NULL;
+    for (int i = 0; i < LODLOG_VIEWS && !v; i++) if (s_lv[i].jobs + s_lv[i].declined && s_lv[i].view == view) v = &s_lv[i];
+    for (int i = 0; i < LODLOG_VIEWS && !v; i++)
+        if (!(s_lv[i].jobs + s_lv[i].declined)) { v = &s_lv[i]; memset(v, 0, sizeof *v); v->view = view; v->h_lo = v->l_lo = 0xFFFFFFFFu; }
+    if (v) {
+        v->band5 = R32(hdr + 0x54 + 4 * 5);
+        {   const uint8_t* o = j->nj->read(j->nj, view & ~15u, 16);
+            for (int k = 0; k < 4; k++) { v->vw[k] = o ? R32(o + 4 * k) : 0; v->k70[k] = R32(hdr + 0x70 + 4 * k); }
+            v->h40 = R32(hdr + 0x40); v->h80 = (uint32_t)hdr[0x80] << 8 | hdr[0x81]; }
+        v->lim1 = cc->lim1; v->lim2 = cc->lim2;
+        v->boxes += j->ws.boxes; v->culled += j->ws.culled; v->lod_near += j->ws.lod_near; v->lod_far += j->ws.lod_far;
+        if (declined) { v->declined++; v->why |= j->fallback; }
+        else {
+            const cull_out* o = &j->out;
+            v->jobs++; v->items += o->total;
+            if (o->total > v->max_items) v->max_items = o->total;
+            if (o->nbatch > v->max_batches) v->max_batches = o->nbatch;
+            v->drop_hdr += o->drop_hdr; v->drop_list += o->drop_list;
+            if (o->h_lo < v->h_lo) v->h_lo = o->h_lo;
+            if (o->h_hi > v->h_hi) v->h_hi = o->h_hi;
+            if (o->l_lo < v->l_lo) v->l_lo = o->l_lo;
+            if (o->l_hi > v->l_hi) v->l_hi = o->l_hi;
+        }
+    }
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    const long long now = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    if (now >= s_lv_next) {
+        if (s_lv_next)
+            for (int i = 0; i < LODLOG_VIEWS; i++) {
+                lod_view_stat* p = &s_lv[i];
+                if (!(p->jobs + p->declined)) continue;
+                float b5; memcpy(&b5, &p->band5, 4);
+                fprintf(stderr, "[lod] cull view %08X x%.3f: %u jobs, %llu items passed (most %u in a job, %u of %d batches), "
+                        "boxes %llu tested %llu culled, LOD switches %llu near %llu far, declined %u (reasons 0x%X), "
+                        "dropped: %u batches %u lists, buffers used: headers %u of %u B, lists %u of %u B; "
+                        "object %08X %08X %08X %08X, +40 %08X, K %08X %08X %08X %08X, +80 %04X\n",
+                        p->view, (double)b5 / 15000.0, p->jobs, (unsigned long long)p->items, p->max_items, p->max_batches, CULL_BATCHES,
+                        (unsigned long long)p->boxes, (unsigned long long)p->culled, (unsigned long long)p->lod_near,
+                        (unsigned long long)p->lod_far, p->declined, p->why, p->drop_hdr, p->drop_list,
+                        p->h_hi > p->h_lo ? p->h_hi - p->h_lo : 0, p->h_hi > p->h_lo ? p->lim1 - p->h_lo : 0,
+                        p->l_hi > p->l_lo ? p->l_hi - p->l_lo : 0, p->l_hi > p->l_lo ? p->lim2 - p->l_lo : 0,
+                        p->vw[0], p->vw[1], p->vw[2], p->vw[3], p->h40, p->k70[0], p->k70[1], p->k70[2], p->k70[3], p->h80);
+            }
+        memset(s_lv, 0, sizeof s_lv);
+        s_lv_next = now + 1000;
+    }
+    __atomic_clear(&s_lv_lock, __ATOMIC_RELEASE);
+}
+
+static int walk210(wws_njob* nj, J* j);
 static int run210(wws_njob* nj)
 {
-    if (!t_j) { t_j = (J*)calloc(1, sizeof(J)); if (!t_j) { nj->fallback = CF_MEM; return 0; } }
-    J* j = t_j;
-    j->nj = nj; j->fallback = 0; j->qn = 0;
+    if (!t_j) {
+        t_j = (J*)calloc(1, sizeof(J));
+        if (t_j) { t_j->q = (QE*)malloc(sizeof(QE) * QMAX); t_j->qcap = QMAX; }
+        if (!t_j || !t_j->q) { free(t_j); t_j = NULL; psf_job_unknown(g_psf); nj->fallback = CF_MEM; return 0; }
+    }
+    cull_psf_begin(&t_j->psf);
+    return cull_psf_end(&t_j->psf, walk210(nj, t_j));
+}
+static int walk210(wws_njob* nj, J* j)
+{
+    {   /* (native/caps) the last job's deepest queue on this thread, for the caps counter */
+        uint32_t cur = __atomic_load_n(&g_caps_q210[0], __ATOMIC_RELAXED);
+        while (j->qpeak > cur && !__atomic_compare_exchange_n(&g_caps_q210[0], &cur, j->qpeak, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+    }
+    j->nj = nj; j->fallback = 0; j->qn = 0; j->qpeak = 0;
+    memset(&j->ws, 0, sizeof j->ws);
     cull_out_reset(&j->out);
     /* the layout the worker assumes */
     const wws_nbuf* b1 = &nj->buf[1];
@@ -406,6 +555,7 @@ static int run210(wws_njob* nj)
     if (ne != 3 || esz[0] != 0x90 || ((eea[0] | eea[1] | eea[2]) & 15)) { nj->fallback = CF_LAYOUT; return 0; }
     const uint8_t* hdr = nj->read(nj, eea[0], 0x90);
     if (!hdr) { nj->fallback = CF_EA; nj->bad_ea = eea[0]; nj->bad_size = 0x90; return 0; }
+    cull_psf_view(&j->psf, nj, R32(hdr + 0x3C), R32(hdr + 0x40));
     const uint32_t nplanes = R32(hdr + 0x30), rootlen = R32(hdr + 0x34);
     if (!nplanes || !rootlen) return 1;                  /* 0x5BC8: the wrapper skips the worker: nothing written */
     if (esz[1] != ((32u * nplanes + 15u) & ~15u) || nplanes > 0x800 || rootlen > esz[2]) { nj->fallback = CF_LAYOUT; return 0; }
@@ -414,10 +564,29 @@ static int run210(wws_njob* nj)
     if (!bsp || !root) { nj->fallback = CF_EA; nj->bad_ea = bsp ? eea[2] : eea[1]; nj->bad_size = bsp ? esz[2] : esz[1]; return 0; }
     j->hdr = hdr;
     j->cam = LQ(hdr);
+    j->bdiv = 1.0f;
+    {   /* (GitHub #165) the sun shadow keeps the game's own LOD radii when the title's Detail distance is above 1.0:
+         * the three cascades' view objects are one class (vtable 0x009449D0, EBOOT v1.04; run rs-id1, PS3_LOD_LOG=1:
+         * the main view 0x00953BE8 and the reflection view 0x00954088 are other classes and keep the widened radii).
+         * Bands 0..5 only (band 6 is FLT_MAX times the factor). PS3_LOD_SHADOW_CAP=0 (the title's switch) = 0 here. */
+        const uint32_t dv = __atomic_load_n(&g_wws_lod_shadow_div, __ATOMIC_ACQUIRE);
+        float d; memcpy(&d, &dv, 4);
+        if (d > 1.0f && d < 64.0f) {
+            const uint32_t view = R32(hdr + 0x3C);
+            const uint8_t* o = (view & 3u) ? NULL : nj->read(nj, view, 4);
+            if (o && R32(o) == 0x009449D0u) j->bdiv = d;
+        }
+    }
+    j->owned = cull_owned_for(nj, R32(hdr + 0x3C), &j->okey);
     const F4 h70 = LQ(hdr + 0x70);
     if (FBAD(j->cam, 7) || FBAD(h70, 15)) { nj->fallback = CF_FLOAT; return 0; }
     j->hscale = FLANE(h70, 0);
     j->V.cam = j->cam; j->V.hscale = FLANE(h70, 0); j->V.minsize2 = FLANE(h70, 1); j->V.ratio = FLANE(h70, 2);
+    {   /* (deck-merge) Far shadow detail, as j210_ktweak: y > 0 -> y * k (host float multiply, before the job's FP mode) */
+        const float k = j210_shadow_lod();
+        if (k > 1.0f) { float y; memcpy(&y, &j->V.minsize2, 4); if (y > 0.0f) { y *= k; memcpy(&j->V.minsize2, &y, 4); } }
+    }
+    cull_caster_size(&j->V, R32(hdr + 0x3C));
     j->V.cliph = FLANE(h70, 3); j->V.clip = hdr[0x81] != 0;
     j->V.bsp.p = bsp; j->V.bsp.nbytes = esz[1]; j->V.bsp.n = nplanes;
     cull_bsp_prepare(&j->V.bsp);
@@ -428,7 +597,7 @@ static int run210(wws_njob* nj)
     const unsigned csr = cull_float_enter();
     PT(4, (walk(j, root, rootlen, root + esz[2]), 0));
     if (cull_float_leave(csr)) j->fallback |= CF_FLOAT;
-    if (j->fallback) { nj->fallback = j->fallback; return 0; }
+    if (j->fallback) { nj->fallback = j->fallback; if (lodlog_on()) lodlog_job(j, hdr, &cc, 1); return 0; }
     if (j->out.nbatch) {
         /* the cursors' lines must be guest memory: the MFC refuses an atomic on anything else (the job would spin) */
         if (!nj->read(nj, cc.cur1 & ~127u, 128) || !nj->read(nj, cc.cur2 & ~127u, 128)) {
@@ -436,6 +605,7 @@ static int run210(wws_njob* nj)
         }
         cull_publish(nj, &j->out, &cc);
     }
+    if (lodlog_on()) lodlog_job(j, hdr, &cc, 0);
     return 1;
 }
 

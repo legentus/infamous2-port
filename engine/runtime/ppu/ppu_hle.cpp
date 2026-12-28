@@ -16,10 +16,12 @@
  *
  * Compiled as C++ (matches the lifted output). Game-agnostic.
  */
+#include "ps3emu/ps3_host_exit.h"   /* ps3_host_end */
 #include "ppu_recomp.h"   /* ppu_context */
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
 #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
+#include "ps3emu/ps3_slowframe.h"   /* (freeze-events) PS3_SLOWFRAME */
 #include <stdlib.h>       /* getenv */
 #include <stdint.h>
 #include <stdio.h>
@@ -213,6 +215,7 @@ static void ps3_hle_unresolved(uint32_t nid, ppu_context* ctx)
 }
 
 extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
+extern "C" void ppu_prof_stamp_ra(void* ctx, void* ra);
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
 /* (C functions: the body's own block-scope declarations of them took C linkage from the
  * extern "C" function they sat in before the drain wrapper below) */
@@ -279,7 +282,7 @@ static void ps3_hle_call_body(uint32_t nid, ppu_context* ctx)
         return;
     }
     /* Guest-PC breadcrumb for the sampling profiler (see lv2_syscall). */
-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+    ppu_prof_stamp_ra(ctx, __builtin_return_address(0));   /* (mes) resolved when read (sys_ppu_thread.c) */
     g_last_hle_nid = nid;
     /* Stamp the NAME here too, not only where a handler is found below.
      *
@@ -359,6 +362,18 @@ static void ps3_hle_call_body(uint32_t nid, ppu_context* ctx)
     { static std::atomic<int> _ns=-1; if(_ns<0)_ns=getenv("FLOW_NOSPILL")?1:0;
       if(!_ns) vm_write64(ctx->gpr[1] + 0x28, ctx->gpr[2]); }
 
+    /* sys_prx_exitspawn_with_level: the first thing the guest's exit() calls,
+     * so the game's main() has returned and its own shutdown is complete (a
+     * quit from the menu; sys_event.c's queue destroy used to stop it half-way).
+     * What exit() would do next is of no use here: the static destructors over
+     * memory the shutdown has given back, which call NULL pointers without end
+     * and never reach sys_process_exit. The process ends now, a save that is
+     * being written first (ps3_host_end). */
+    if (nid == 0xA2C7BA64u) {
+        printf("[exit] the game has ended by itself\n");
+        ps3_host_end(0);
+    }
+
     /* A loaded firmware module (runtime/prx) that exports this NID serves it,
      * as the PS3 loader's linkage would: call the lifted module through its
      * OPD, with its own TOC. The caller's TOC is restored on the way out
@@ -390,7 +405,9 @@ static void ps3_hle_call_body(uint32_t nid, ppu_context* ctx)
             g_last_hle_name = g_ctx[i].name;
             { unsigned t = (unsigned)ctx->thread_id;
               if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = g_ctx[i].name; }
+            const uint64_t sf0 = ps3_sf_main() ? ps3_sf_tsc() : 0;   /* (freeze-events) PS3_SLOWFRAME */
             g_ctx[i].fn(ctx);
+            if (sf0) ps3_sf_hle(g_ctx[i].name, ps3_sf_tsc() - sf0);
             { unsigned t = (unsigned)ctx->thread_id;
               if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
             return;
@@ -477,8 +494,10 @@ static void ps3_hle_call_body(uint32_t nid, ppu_context* ctx)
                     (uint32_t)ctx->gpr[6],(uint32_t)ctx->gpr[7],(uint32_t)ctx->gpr[8]);
     }
     hle_generic fn = (hle_generic)e->handler;
+    const uint64_t sf0 = ps3_sf_main() ? ps3_sf_tsc() : 0;   /* (freeze-events) PS3_SLOWFRAME */
     uint64_t r = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
                     ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
+    if (sf0) ps3_sf_hle(e->name, ps3_sf_tsc() - sf0);
     ctx->gpr[3] = r;   /* PPC return value */
     /* PS3_HLE_PTRCHECK: the guest stores HLE return values as guest pointers, so
      * an HLE returning a value outside guest RAM (>= 0x10000000) that is not a
@@ -497,8 +516,12 @@ static void ps3_hle_call_body(uint32_t nid, ppu_context* ctx)
  * pending (g_trampoline_fn); draining it here, on the way out, is the same call at the same point,
  * so a PPU_DRAIN_NONE lift leaves the drain out after every call. A lift that keeps its drains
  * finds nothing left to run. */
+extern "C" { extern void (*volatile g_ps3_io_note)(int read_done); }   /* runtime/syscalls/sys_timer.c */
+extern "C" int ppu_pc_locks(uint32_t nid, ppu_context* c);   /* (native/main1) libs/system/pc_lwmutex.c */
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
+    { void (*const n)(int) = g_ps3_io_note; if (n) n(0); }   /* (native/main) PS3_IO_WAIT: the file thread moved on */
+    if (ppu_pc_locks(nid, ctx)) return;                      /* a light mutex: no module call, no tick delivery */
     ps3_hle_call_body(nid, ctx);
     while (g_trampoline_fn) {
         void (*tf)(void*) = g_trampoline_fn;

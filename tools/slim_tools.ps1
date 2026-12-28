@@ -1,22 +1,37 @@
 # The slim Setup's own tools (v0.6.0), instead of 1.4 GB of build tools: the prebuilt engine (Infamous2Recomp.exe +
-# SDL2.dll: no game code in it), the official clang + lld (only what a module build needs), python.org's embeddable
-# Python and PyPI's pycryptodome (tools\ps3tool.py is fast with it). About 48 MB, listed with their sizes and SHA-256
+# SDL3.dll: no game code in it), the official clang + lld (only what a module build needs), python.org's embeddable
+# Python and PyPI's pycryptodome (tools\ps3tool.py is fast with it). About 110 MB, listed with their sizes and SHA-256
 # in tools\slim_assets.json (made by tools\make_slim_assets.py) and attached to the GitHub release it names.
 # Dot-sourced by tools\setup_build.ps1:
-#   Install-SlimTools        each asset downloaded (unless its folder already holds that SHA-256), checked, unpacked
+#   Install-SlimTools [<role>, ...]   (python, pycrypto, toolchain, engine; none = all) each asset downloaded (unless its folder already holds that SHA-256), checked, unpacked
 #                            into tools-cache\slim\<engine|llvm|python>; prints Setup's "  progress:" lines
 #   Get-SlimPaths            @{ Engine = <exe>; Llvm = <dir>; Python = <exe>; Profdata = <exe> } (or $null each)
 # Where from: https://github.com/SamiEnazi/infamous2-port/releases/download/<release>/<name>, or for tests and offline
 # installs PORT_SETUP_RELEASES=<base url> (http://127.0.0.1:8765/releases/download), or PORT_SLIM_ASSETS=<folder
 # holding the files>. A file is used only when its size and SHA-256 are the manifest's.
+# The full zip (tools\make_release_zip.ps1 -Full) brings the files along in <port folder>\setup-files: found there, they
+# are used the same way (size and SHA-256 checked) and nothing is downloaded.
 
 $script:SlimRepo = "SamiEnazi/infamous2-port"
 
 function Get-SlimManifest {
     $root = Split-Path -Parent $PSScriptRoot
     $p = Join-Path $root "tools\slim_assets.json"
-    if (-not (Test-Path -LiteralPath $p)) { throw "tools\slim_assets.json is missing: download the port again with Setup.exe" }
+    if (-not (Test-Path -LiteralPath $p)) { throw "tools\slim_assets.json is missing: download the port again" }
     Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+}
+
+# The folders that may hold the files already: PORT_SLIM_ASSETS, then the full zip's setup-files.
+function Get-SlimLocalDirs {
+    @($env:PORT_SLIM_ASSETS, (Join-Path (Split-Path -Parent $PSScriptRoot) "setup-files")) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
+}
+# Is this file there with the right size? (its SHA-256 is checked when it is used)
+function Test-SlimLocal($A) {
+    foreach ($d in @(Get-SlimLocalDirs)) {
+        $f = Get-Item -LiteralPath (Join-Path $d $A.name) -ErrorAction SilentlyContinue
+        if ($f -and $f.Length -eq [long]$A.size) { return $true }
+    }
+    $false
 }
 
 function Get-SlimDir([string]$Role) {
@@ -44,6 +59,17 @@ function Test-SlimReady([string]$Dir, [string]$Role, [string]$Sha, $Same = @()) 
     if (-not (Test-Path -LiteralPath $m)) { return $false }
     $have = (Get-Content -LiteralPath $m -Raw).Trim()
     ($have -eq $Sha) -or (@($Same | ForEach-Object { ([string]$_).ToUpperInvariant() }) -contains $have)
+}
+
+# Is this asset unpacked, with its programs still there? (An antivirus program may have taken one since: unpacked again
+# then, instead of stopping at "no clang" for ever.)
+function Test-SlimAsset($A) {
+    $dir = Get-SlimDir $A.role
+    if (-not (Test-SlimReady $dir $A.role ([string]$A.sha256).ToUpperInvariant() $A.same_as)) { return $false }
+    $need = @(switch ([string]$A.role) { "python" { "python.exe" } "pycrypto" { "Lib\site-packages\Crypto" } "toolchain" { "bin\clang.exe" } "engine" { "Infamous2Recomp.exe" } })
+    $need += @($A.contents | Where-Object { $_ -match '^[\w./-]+\.(exe|dll|proftext)$' })
+    foreach ($f in $need) { if (-not (Test-Path -LiteralPath (Join-Path $dir $f))) { return $false } }
+    $true
 }
 
 # One archive unpacked into an empty folder, with nothing that can dead-end (GitHub #62, #70: Windows 10's tar.exe
@@ -110,15 +136,14 @@ function Get-SlimAsset($A, [string]$Out) {
     $sha = ([string]$A.sha256).ToUpperInvariant()
     if ((Test-Path -LiteralPath $Out) -and (Get-Item -LiteralPath $Out).Length -eq [long]$A.size -and
         (Get-FileHash -LiteralPath $Out -Algorithm SHA256).Hash -eq $sha) { return }
-    if ($env:PORT_SLIM_ASSETS) {
-        $local = Join-Path $env:PORT_SLIM_ASSETS $A.name
-        if (Test-Path -LiteralPath $local) {
-            "  $($A.name): from $env:PORT_SLIM_ASSETS"
-            Copy-Item -LiteralPath $local -Destination $Out -Force
-            if ((Get-FileHash -LiteralPath $Out -Algorithm SHA256).Hash -eq $sha) { return }
-            Remove-Item -LiteralPath $Out -Force
-            "  $($A.name) in $env:PORT_SLIM_ASSETS has the wrong SHA-256: downloading it instead"
-        }
+    foreach ($d in @(Get-SlimLocalDirs)) {
+        $local = Join-Path $d $A.name
+        if (-not (Test-Path -LiteralPath $local)) { continue }
+        "  $($A.name): from $d"
+        Copy-Item -LiteralPath $local -Destination $Out -Force
+        if ((Get-FileHash -LiteralPath $Out -Algorithm SHA256).Hash -eq $sha) { return }
+        Remove-Item -LiteralPath $Out -Force
+        "  $($A.name) in $d has the wrong SHA-256 (a damaged or older file): not used"
     }
     $rel = if ($A.release) { [string]$A.release } else { [string](Get-SlimManifest).release }
     $base = if ($env:PORT_SETUP_RELEASES) { $env:PORT_SETUP_RELEASES.TrimEnd('/') } else { "https://github.com/$script:SlimRepo/releases/download" }
@@ -130,24 +155,24 @@ function Expand-Zip([string]$Zip, [string]$Dir) {
     [IO.Compression.ZipFile]::ExtractToDirectory($Zip, $Dir)
 }
 
-function Install-SlimTools {
+function Install-SlimTools([string[]]$Roles = @("python", "pycrypto", "toolchain", "engine")) {
     $man = Get-SlimManifest
     $root = Split-Path -Parent $PSScriptRoot
     $dl = Join-Path $root "tools-cache\slim\dl"
     New-Item -ItemType Directory -Force $dl | Out-Null
-    $assets = @($man.assets)
-    $want = @($assets | Where-Object { -not (Test-SlimReady (Get-SlimDir $_.role) $_.role ([string]$_.sha256).ToUpperInvariant() $_.same_as) })
+    $assets = @($man.assets | Where-Object { $Roles -contains $_.role })
+    $want = @($assets | Where-Object { -not (Test-SlimAsset $_) })
     $total = ($want | Measure-Object -Property size -Sum).Sum
-    if ($want.Count) { "  the port's tools: {0} file(s), {1:N1} MB from the port's GitHub releases ({2})" -f $want.Count, ($total / 1MB), ((@($want | ForEach-Object { if ($_.release) { [string]$_.release } else { [string]$man.release } }) | Sort-Object -Unique) -join ", ") }
+    if ($want.Count -and -not @($want | Where-Object { -not (Test-SlimLocal $_) }).Count) { "  the port's tools: {0} file(s), {1:N1} MB, all here already: nothing to download" -f $want.Count, ($total / 1MB) }
+    elseif ($want.Count) { "  the port's tools: {0} file(s), {1:N1} MB from the port's GitHub releases ({2})" -f $want.Count, ($total / 1MB), ((@($want | ForEach-Object { if ($_.release) { [string]$_.release } else { [string]$man.release } }) | Sort-Object -Unique) -join ", ") }
     $doneBytes = 0L
     # Python first: it unpacks the compiler (.tar.xz), and pycryptodome goes into its folder; the engine last (the
     # build copies it beside the game)
-    $order = @("python", "pycrypto", "toolchain", "engine")
-    foreach ($role in $order) {
+    foreach ($role in "python", "pycrypto", "toolchain", "engine") {
         foreach ($a in @($assets | Where-Object { $_.role -eq $role })) {
             $sha = ([string]$a.sha256).ToUpperInvariant()
             $dir = Get-SlimDir $role
-            if (Test-SlimReady $dir $role $sha $a.same_as) { "  $($a.name): ready ($($a.role))"; continue }
+            if (Test-SlimAsset $a) { "  $($a.name): ready ($($a.role))"; continue }
             $file = Join-Path $dl $a.name
             try {
                 Get-SlimAsset $a $file | ForEach-Object {
@@ -156,12 +181,15 @@ function Install-SlimTools {
                         $p = [int]$Matches[1]
                         "  progress: {0}% downloading the port's tools ({1})" -f [int][Math]::Min(99, 100 * ($doneBytes + $a.size * $p / 100) / [Math]::Max(1, $total)), $a.name
                     } else { $_ }
+                    # the copy of the game beside it stops when nobody reads what it says (tools\setup_copy.ps1)
+                    if (Get-Command Update-GameCopy -ErrorAction SilentlyContinue) { Update-GameCopy }
                 }
             } catch {
                 if ($a.optional) { "  note: $($a.name) could not be downloaded ($($_.Exception.Message)): ps3tool works without it, only slower"; continue }
                 throw
             }
             $doneBytes += [long]$a.size
+            "  progress: {0}% the port's tools ({1})" -f [int][Math]::Min(99, 100 * $doneBytes / [Math]::Max(1, $total)), $a.name
             "  {0}: {1:N1} MB, SHA-256 checked" -f $a.name, ($a.size / 1MB)
             if ($role -eq "pycrypto") {
                 $site = Join-Path $dir "Lib\site-packages"
@@ -188,14 +216,14 @@ function Install-SlimTools {
     }
     Remove-Item -LiteralPath $dl -Recurse -Force -ErrorAction SilentlyContinue
     $p = Get-SlimPaths
-    if (-not $p.Engine) { throw "no engine after getting the port's tools (tools-cache\slim\engine\Infamous2Recomp.exe)" }
-    if (-not $p.Llvm) { throw "no clang after getting the port's tools (tools-cache\slim\llvm\bin\clang.exe)" }
-    if (-not $p.Python) { throw "no Python after getting the port's tools (tools-cache\slim\python\python.exe)" }
-    "  progress: 100% the port's tools are ready"
+    if (-not $p.Engine -and $Roles -contains "engine") { throw "the port's game engine was unpacked, but it is gone again (tools-cache\slim\engine\Infamous2Recomp.exe). An antivirus program on this PC? Look in its history for what it took and why. If you decide to allow it, press Try again" }
+    if (-not $p.Llvm -and $Roles -contains "toolchain") { throw "the compiler was unpacked, but it is gone again (tools-cache\slim\llvm\bin\clang.exe). An antivirus program on this PC? Look in its history for what it took and why. If you decide to allow it, press Try again" }
+    if (-not $p.Python) { throw "the port's Python was unpacked, but it is gone again (tools-cache\slim\python\python.exe). An antivirus program on this PC? Look in its history for what it took and why. If you decide to allow it, press Try again" }
+    if ($Roles -contains "engine") { "  progress: 100% the port's tools are ready" }
 }
 
 # Before v0.6.0 Setup downloaded full build tools into tools-cache\ (Python, CMake, Ninja, LLVM, MSVC, the Windows SDK:
-# about 2 GB) and built SDL2/glslang into deps\. The prebuilt engine needs none of it: deleted, with work\venv and the
+# about 2 GB) and built SDL2 (now SDL3)/glslang into deps\. The prebuilt engine needs none of it: deleted, with work\venv and the
 # engine's old CMake build files in work\port\build (the lifted game in work\port stays: an update reuses it).
 function Remove-OldBuildTools {
     $root = Split-Path -Parent $PSScriptRoot

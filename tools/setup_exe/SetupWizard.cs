@@ -9,14 +9,14 @@
 //      needed: an encrypted disc image's disc key (.dkey), a PSN copy's license (.rap). Their files are only passed
 //      on, by path, to tools\ps3tool.py (a black box).
 //   3. tools\setup_build.ps1 -Source <the pick> -Cleanup [-Pgo]: it downloads the port's own tools (the prebuilt
-//      engine, clang + lld, an embeddable Python: about 48 MB, tools\slim_assets.json), copies or extracts the game
+//      engine, clang + lld, an embeddable Python: about 110 MB, tools\slim_assets.json), copies or extracts the game
 //      INTO the port's folder (the folder can then be moved or copied anywhere), gets the game's update and the
 //      firmware files from Sony's servers (or RPCS3's copies when it has them: RPCS3 is not needed), builds.
 //      Its lines "== [n/10] <step>" (12 steps with -Pgo), "  progress: <n>% <what>", "== FAILED: <why>",
 //      "  needs: disc-key" / "  needs: rap <id>" drive the bar; "  compile log: <file>" names the log whose
 //      "[k/N]" lines to follow, "  player-note: <text>" is shown under the bar for that step, "  pgo: used (...)" /
-//      "  pgo: not used: <why>" end the Done line. -Pgo = the "Optimise for this PC" box (on by default,
-//      remembered per folder in work\setup-no-pgo); it never makes Setup fail.
+//      "  pgo: not used: <why>" end the Done line. -Pgo: always passed since 2026-12-07 (the box is gone: the module
+//      is compiled with the release's shipped profile, no training run); it never makes Setup fail.
 //   4. A big Play button.
 // Nothing is installed on Windows; nothing of Microsoft's is downloaded any more (the engine comes prebuilt).
 //
@@ -26,10 +26,12 @@
 //
 // Test switches (README.md): --test-build, --rpcs3 <folder>, --no-rpcs3, --disc <folder|.iso|.pkg> (or --game),
 // --disc-key <file>, --rap <file>, --folder <folder>, --no-shortcut, --no-cleanup, --no-pgo, --exit-when-done,
-// --page done|ask; --pgo with --prepare or --update --no-window (they do not train unless asked: the training opens
+// --page done|ask|working|failed; --pgo with --prepare or --update --no-window (they do not train unless asked: the training opens
 // the game's window).
 // The updater (tools\update_check.ps1, F2 > Update in the game): --update --folder <port folder> [--to v0.6.1]
 // = "Update to the latest version" at once, in the window; with --no-window [--dry-run] without one (class Headless).
+// The game launcher (Launcher.cs; the desktop shortcut): --launcher [--folder <port folder>]; a folder whose game is not
+// built yet gets this wizard instead.
 
 using System;
 using System.Collections.Concurrent;
@@ -54,9 +56,9 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("inFAMOUS 2 Native PC Port (unofficial fan project)")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Sami Enazi. MIT license.")]
 [assembly: AssemblyTrademark("inFAMOUS is a trademark of Sony Interactive Entertainment LLC. Not affiliated with Sony or Sucker Punch.")]
-[assembly: AssemblyVersion("0.6.1.0")]
-[assembly: AssemblyFileVersion("0.6.1.0")]
-[assembly: AssemblyInformationalVersion("0.6.1")]
+[assembly: AssemblyVersion("0.7.7.0")]
+[assembly: AssemblyFileVersion("0.7.7.0")]
+[assembly: AssemblyInformationalVersion("0.7.7")]
 
 namespace Inf2Setup
 {
@@ -83,6 +85,12 @@ namespace Inf2Setup
             if (opt.Update && opt.NoWindow) return Headless.Run(opt, Path.GetDirectoryName(Path.GetFullPath(Application.ExecutablePath)));
             Theme.Init(FitScale());
             string exeDir = Path.GetDirectoryName(Path.GetFullPath(Application.ExecutablePath));
+            // the desktop shortcut: the launcher for a built game; a folder without one gets the wizard
+            if (opt.Launcher && !opt.Update)
+            {
+                string root = Path.GetFullPath(string.IsNullOrEmpty(opt.Folder) ? exeDir : opt.Folder).TrimEnd('\\');
+                if (Util.HasPort(root) && File.Exists(Util.BuiltExe(root))) return Launcher.Run(root, exeDir);
+            }
             // --update works on --folder (play.ps1 starts a Setup.exe it built in work\update\setup): that folder's lock
             string lockDir = opt.Update && !string.IsNullOrEmpty(opt.Folder) ? Path.GetFullPath(opt.Folder).TrimEnd('\\') : exeDir;
             bool first;
@@ -105,6 +113,7 @@ namespace Inf2Setup
         {
             float s = 1f;
             try { using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) s = g.DpiX / 96f; } catch (Exception) { }
+            s = Util.TestScale(s);
             try
             {
                 Rectangle wa = Screen.PrimaryScreen.WorkingArea;
@@ -116,12 +125,23 @@ namespace Inf2Setup
             return Math.Max(0.75f, s);
         }
 
+        // (GitHub #169) the whole exception goes to %TEMP%\inFAMOUS2-port-setup-crash.log, and the box says where
         static void Oops(Exception e)
         {
+            string file = null;
             try
             {
-                MessageBox.Show("Setup ran into a problem it did not expect:\n\n" + (e != null ? e.Message : "unknown error") +
-                    "\n\nPlease report it on GitHub (SamiEnazi/infamous2-port, Issues) with a screenshot of this message.",
+                file = Path.Combine(Path.GetTempPath(), "inFAMOUS2-port-setup-crash.log");
+                File.WriteAllText(file, string.Format("Setup.exe {0} {1:yyyy-MM-dd HH:mm}, Windows {2}\r\n{3}\r\n",
+                    Application.ProductVersion, DateTime.Now, Environment.OSVersion.Version, e != null ? e.ToString() : "unknown error"));
+            }
+            catch (Exception) { file = null; }
+            try
+            {
+                MessageBox.Show("Setup ran into a problem it did not expect:\n\n" + Util.Describe(e) +
+                    "\n\nPlease report it on GitHub (SamiEnazi/infamous2-port, Issues) with a screenshot of this message" +
+                    (file != null ? " and the text of the file " + file + "." : ".") +
+                    "\n\n(Ctrl+C copies this message.)",
                     MainForm.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             catch (Exception) { }
@@ -139,6 +159,7 @@ namespace Inf2Setup
         public bool NoRpcs3;             // --no-rpcs3 (or PORT_SETUP_NO_RPCS3=1): RPCS3 is not looked for, nor used
         public bool NoPgo, Pgo;          // the window's "Optimise for this PC" box off; --prepare / --no-window with it
         public bool Update, NoWindow;    // --update [--no-window]: the newest port over --folder (the updater)
+        public bool Launcher;            // --launcher: the game launcher (Launcher.cs) for --folder or Setup.exe's folder
         public string To;                // --to v0.5.1: the version the update brings (only shown)
 
         public static Opts Parse(string[] a)
@@ -149,6 +170,25 @@ namespace Inf2Setup
             {
                 string k = a[i].ToLowerInvariant();
                 string v = i + 1 < a.Length ? a[i + 1] : null;
+                // --game=<path> (one argument, flag and file together): how RecompLauncher passes a file that may be
+                // left out (an optional input, or the copy under keeps_copy). The value is then not the next argument.
+                int eq = k.StartsWith("--", StringComparison.Ordinal) ? k.IndexOf('=') : -1;
+                if (eq > 2)
+                {
+                    v = a[i].Substring(eq + 1);
+                    k = k.Substring(0, eq);
+                    switch (k)
+                    {
+                        case "--disc": case "--game": o.Disc = v; break;
+                        case "--rpcs3": o.Rpcs3 = v; break;
+                        case "--disc-key": o.DiscKey = v; break;
+                        case "--rap": o.Rap = v; break;
+                        case "--folder": o.Folder = v; break;
+                        case "--to": o.To = v; break;
+                        case "--page": o.Page = v; break;
+                    }
+                    continue;
+                }
                 switch (k)
                 {
                     case "--prepare": o.Prepare = true; break;
@@ -180,6 +220,7 @@ namespace Inf2Setup
                     case "--update": o.Update = true; break;
                     case "--no-window": o.NoWindow = true; break;
                     case "--to": o.To = v; i++; break;
+                    case "--launcher": o.Launcher = true; break;
                 }
             }
             return o;
@@ -188,24 +229,25 @@ namespace Inf2Setup
 
     // ------------------------------------------------------------------ look
 
-    // The game's menu theme (toolkit vk_overlay_theme.cpp, "hero"): charcoal panels, electric blue.
+    // The "Living comic" look of the launcher (Comic.cs): ink on cream paper, red for the main action, blue ink links.
+    // Every colour pair here reads at 4.5:1 or better.
     static class Theme
     {
-        public static readonly Color Bg = Color.FromArgb(14, 16, 21);
-        public static readonly Color Card = Color.FromArgb(22, 26, 34);
-        public static readonly Color CardHi = Color.FromArgb(30, 36, 47);
-        public static readonly Color Line = Color.FromArgb(44, 52, 67);
-        public static readonly Color Text = Color.FromArgb(236, 241, 247);
-        public static readonly Color Dim = Color.FromArgb(153, 166, 184);
-        public static readonly Color Accent = Color.FromArgb(63, 169, 255);
-        public static readonly Color AccentHover = Color.FromArgb(104, 188, 255);
-        public static readonly Color AccentDown = Color.FromArgb(40, 140, 225);
-        public static readonly Color AccentHi = Color.FromArgb(150, 210, 255);
-        public static readonly Color SelBg = Color.FromArgb(17, 40, 64);
-        public static readonly Color Good = Color.FromArgb(74, 201, 120);
-        public static readonly Color Bad = Color.FromArgb(255, 110, 110);
-        public static readonly Color Ink = Color.FromArgb(6, 18, 32);      // text on the blue
-        public static readonly Color LogBg = Color.FromArgb(9, 11, 15);
+        public static readonly Color Bg = Comic.Paper;
+        public static readonly Color Card = Comic.PaperDeep;
+        public static readonly Color CardHi = Color.FromArgb(250, 240, 200);
+        public static readonly Color Line = Color.FromArgb(150, 140, 120);
+        public static readonly Color Text = Comic.Ink;
+        public static readonly Color Dim = Comic.Muted;
+        public static readonly Color Accent = Comic.BlueInk;
+        public static readonly Color AccentHover = Comic.RedHot;
+        public static readonly Color AccentDown = Color.FromArgb(160, 24, 16);
+        public static readonly Color AccentHi = Comic.RedInk;
+        public static readonly Color SelBg = Comic.Yellow;
+        public static readonly Color Good = Comic.GreenInk;
+        public static readonly Color Bad = Comic.RedInk;
+        public static readonly Color Ink = Comic.Ink;
+        public static readonly Color LogBg = Color.FromArgb(22, 20, 18);
 
         public static float Scale = 1f;
         public static Font Body, Small, Bold, H1, H2, Btn, BtnHuge, Mono;
@@ -214,17 +256,17 @@ namespace Inf2Setup
         public static void Init(float scale)
         {
             Scale = scale;
-            Body = Px("Segoe UI", 14.5f, FontStyle.Regular);
-            Small = Px("Segoe UI", 12.5f, FontStyle.Regular);
-            Bold = Px("Segoe UI", 15f, FontStyle.Bold);
-            H1 = Px("Segoe UI", 34f, FontStyle.Bold);
-            H2 = Px("Segoe UI", 17f, FontStyle.Bold);
-            Btn = Px("Segoe UI", 13.5f, FontStyle.Bold);
-            BtnHuge = Px("Segoe UI", 24f, FontStyle.Bold);
-            Mono = Px("Consolas", 12f, FontStyle.Regular);
+            Body = Px(Fonts.Body, 14f, FontStyle.Regular);
+            Small = Px(Fonts.Body, 12.5f, FontStyle.Regular);
+            Bold = Px(Fonts.Body, 15f, FontStyle.Bold);
+            H1 = Px(Fonts.Head, 34f, FontStyle.Regular);
+            H2 = Px(Fonts.Head, 20f, FontStyle.Regular);
+            Btn = Px(Fonts.Head, 16f, FontStyle.Regular);
+            BtnHuge = Px(Fonts.Head, 30f, FontStyle.Regular);
+            Mono = Px(Fonts.Mono, 12f, FontStyle.Regular);
         }
 
-        static Font Px(string face, float px, FontStyle st) { return new Font(face, px * Scale, st, GraphicsUnit.Pixel); }
+        static Font Px(FontFamily face, float px, FontStyle st) { return Fonts.Px(face, px * Scale, st); }
 
         public static int S(double v) { return (int)Math.Round(v * Scale); }
 
@@ -290,7 +332,7 @@ namespace Inf2Setup
         }
 
         // A dark title bar to match (Windows 10 1809+ and 11; ignored elsewhere).
-        public static void DarkTitle(IntPtr h, Color caption)
+        public static void DarkTitle(IntPtr h, Color caption)   // (the comic's: ink)
         {
             try
             {
@@ -367,7 +409,7 @@ namespace Inf2Setup
 
     static class Util
     {
-        public static readonly string[] Titles = { "BCES01143", "BCES01144", "BCES01229", "BCUS98125", "NPUA80638", "NPEA00318" };
+        public static readonly string[] Titles = { "BCES01143", "BCES01144", "BCES01229", "BCUS98125", "BCAS20181", "NPUA80638", "NPEA00318" };
 
         // Re-read PATH from the registry (Machine + User), so the checks see what the PC has now.
         public static void RefreshPath()
@@ -475,6 +517,66 @@ namespace Inf2Setup
                                                    Path.Combine(w, "System32\\WindowsPowerShell\\v1.0") });
         }
 
+        // PORT_SETUP_SCALE=1.25 / 1.5: the window drawn as at that Windows display scaling (tests: screenshots of the
+        // layouts at 125% and 150% on any screen); it is still made smaller to fit the screen.
+        public static float TestScale(float dpi)
+        {
+            double v;
+            string e = Environment.GetEnvironmentVariable("PORT_SETUP_SCALE");
+            return !string.IsNullOrEmpty(e) && double.TryParse(e, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v) && v >= 0.5 && v <= 4
+                ? (float)v : dpi;
+        }
+
+        // (GitHub #169) What went wrong, in words that make the next bug report useful. A problem Setup expects (a
+        // file, the network, a stop) keeps its own words; anything else is a bug in Setup: its type and where it
+        // happened go with it (the top frame, and Setup's own first frame when the top one is inside .NET).
+        public static string Describe(Exception ex)
+        {
+            if (ex == null) return "unknown error";
+            if (ex is IOException || ex is UnauthorizedAccessException || ex is WebException || ex is OperationCanceledException) return ex.Message;
+            string where = Where(ex);
+            return "Setup ran into a bug (" + ex.GetType().Name + (where != null ? " in " + where : "") + "): " + ex.Message.TrimEnd('.', ' ') + ".";
+        }
+
+        static string Where(Exception ex)
+        {
+            try
+            {
+                StackFrame[] fs = new StackTrace(ex, false).GetFrames();
+                if (fs == null) return null;
+                string top = null, own = null;
+                foreach (StackFrame f in fs)
+                {
+                    MethodBase m = f.GetMethod();
+                    if (m == null) continue;
+                    string n = (m.DeclaringType != null ? m.DeclaringType.Name + "." : "") + m.Name;
+                    if (top == null) top = n;
+                    if (m.DeclaringType != null && m.DeclaringType.Namespace == "Inf2Setup") { own = n; break; }
+                }
+                return top == null ? null : own == null || own == top ? top : top + ", from " + own;
+            }
+            catch (Exception) { return null; }
+        }
+
+        // The whole exception (type, message, every frame, inner ones too) as log lines, for "Copy log".
+        public static string[] TraceLines(Exception ex)
+        {
+            if (ex == null) return new string[0];
+            string[] ls = ex.ToString().Replace("\r", "").Split('\n');
+            for (int i = 0; i < ls.Length; i++) ls[i] = "  | " + ls[i].TrimEnd();
+            return ls;
+        }
+
+        // PORT_SETUP_TEST_THROW=<place>: a NullReferenceException there, to test how Setup reports a bug (README.md).
+        public static void TestThrow(string place)
+        {
+            if (string.Equals(Environment.GetEnvironmentVariable("PORT_SETUP_TEST_THROW"), place, StringComparison.OrdinalIgnoreCase))
+            {
+                string s = null;
+                if (s.Length == 0) return;
+            }
+        }
+
         public static bool HasPort(string dir)
         {
             try { return !string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, "tools\\setup_common.ps1")); }
@@ -509,6 +611,39 @@ namespace Inf2Setup
         }
 
         public static string BuiltExe(string repo) { return Path.Combine(repo, "work\\port\\build\\Infamous2Recomp.exe"); }
+
+        // (GitHub #40) The game program and its module (Infamous2Game.dll, or the _v2 one of a processor without AVX2)
+        // missing or empty: antivirus removed them after the build (tools\port_paths.ps1 Get-MissingGameFiles).
+        public static List<string> MissingGameFiles(string repo)
+        {
+            List<string> gone = new List<string>();
+            string b = Path.GetDirectoryName(BuiltExe(repo));
+            Func<string, bool> ok = delegate(string n)
+            {
+                try { FileInfo f = new FileInfo(Path.Combine(b, n)); return f.Exists && f.Length > 0; } catch (Exception) { return false; }
+            };
+            if (!ok("Infamous2Recomp.exe")) gone.Add("Infamous2Recomp.exe");
+            if (!ok("Infamous2Game.dll") && !ok("Infamous2Game_v2.dll")) gone.Add("Infamous2Game.dll");
+            return gone;
+        }
+
+        // The plain words for it: short (one line under the button) or the steps (a message box)
+        public static string MissingGameHelp(string repo, List<string> gone, bool steps)
+        {
+            string what = string.Join(" and ", gone.ToArray()) + (gone.Count > 1 ? " are" : " is");
+            if (!steps)
+                return "The game was built, but " + what + " gone from work\\port\\build: most likely your antivirus removed it. " +
+                       "Add the port's folder as an exclusion in Windows Security, restore the file from Protection history if it is there, then press Try again.";
+            return "The game was built, but " + what + " gone from work\\port\\build in\n" + repo + "\n\n" +
+                   "Most likely your antivirus removed it right after Setup made it: a program built on your own PC is new to it.\n\n" +
+                   "To fix it:\n" +
+                   "1. Windows Security > Virus & threat protection > Manage settings > Exclusions > Add or remove exclusions > " +
+                   "Add an exclusion > Folder, and choose the port's folder:\n   " + repo + "\n" +
+                   "2. If it was quarantined: Windows Security > Virus & threat protection > Protection history, pick it and choose " +
+                   "Restore (or Allow on device).\n" +
+                   "3. Run Setup again (Try again): it builds the game again.\n\n" +
+                   "Another antivirus (Avast, AVG, Norton, Bitdefender...) has the same kind of exclusion list and quarantine in its own settings.";
+        }
 
         // An install Setup made before, where DefaultTarget would put it (no folder is created here).
         public static string ExistingInstall(string exeDir)
@@ -1094,6 +1229,174 @@ namespace Inf2Setup
     // What the player picked, told in one line before anything is downloaded: a game folder (disc or PSN), a disc
     // image (.iso: its PARAM.SFO read with a small ISO 9660 reader, the same as tools\game_source.py's), a PSN
     // package (.pkg: the content id in its header). Setup's scripts check it again, properly.
+    // (hdtex) "HD texture pack" (a separate download, never made on the player's PC): what this PC can do with it, the same rule as the game's menu
+    // (engine/libs/video/rsx_hdtex.c rsx_hdtex_verdict): video memory (2x textures take ~4x), free disk (~3 GB), cores.
+    // A sign, never a block. Video memory from the display adapters' driver keys (qwMemorySize: 64-bit, unlike WMI's).
+    static class HdCheck
+    {
+        public static int Verdict(string folder, out string text)
+        {
+            long vram = 0; string name = "";
+            try
+            {
+                using (var cls = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                    if (cls != null)
+                        foreach (string sub in cls.GetSubKeyNames())
+                        {
+                            if (sub.Length != 4) continue;
+                            using (var k = cls.OpenSubKey(sub))
+                            {
+                                if (k == null) continue;
+                                long m = 0;
+                                object q = k.GetValue("HardwareInformation.qwMemorySize");
+                                if (q is long) m = (long)q;
+                                else
+                                {
+                                    object d = k.GetValue("HardwareInformation.MemorySize");
+                                    if (d is int) m = (uint)(int)d;
+                                    else if (d is byte[] && ((byte[])d).Length >= 4) m = BitConverter.ToUInt32((byte[])d, 0);
+                                }
+                                if (m > vram) { vram = m; name = (k.GetValue("DriverDesc") as string) ?? ""; }
+                            }
+                        }
+            }
+            catch (Exception) { }
+            double gb = vram / 1073741824.0;
+            bool integrated = vram > 0 && (vram < (2L << 30) || (name.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                                               name.IndexOf("Arc", StringComparison.OrdinalIgnoreCase) < 0));
+            int v = 2;
+            if (vram == 0) { v = 1; text = "could not read this PC's video memory: try it and see"; }
+            else if (integrated || gb < 4.0) { v = 0; text = string.Format("not recommended here: {0}{1:0.#} GB of video memory", integrated ? "shared graphics, " : "", gb); }
+            else if (gb < 6.0) { v = 1; text = string.Format("this PC can, with limits ({0:0.#} GB of video memory)", gb); }
+            else text = string.Format("this PC can handle it ({0:0.#} GB of video memory)", gb);
+            try
+            {
+                string root = Path.GetPathRoot(Path.GetFullPath(string.IsNullOrEmpty(folder) ? "." : folder));
+                long free = new DriveInfo(root).AvailableFreeSpace;
+                if (free < (3L << 30)) { if (v > 1) v = 1; text += string.Format("; only {0:0.#} GB free on {1}", free / 1073741824.0, root.TrimEnd('\\')); }
+            }
+            catch (Exception) { }
+            return v;
+        }
+
+        // (GitHub #152 #166) the pack's .hd3 files where the game looks for them (rsx_hdtex.c hd_init_locked):
+        // <port>\hdtex, then the zip's own hdtex folder one level deeper, Windows' "Extract All" folder, one folder above
+        // the port. The count and the folder found (else <port>\hdtex).
+        public static int PackFiles(string repo, out string folder)
+        {
+            folder = repo == null ? null : Path.Combine(repo, "hdtex");
+            if (repo == null) return 0;
+            string[] dirs = { "hdtex", "hdtex\\hdtex", "inFAMOUS2-port-HD-textures\\hdtex", "hdtex\\inFAMOUS2-port-HD-textures\\hdtex", "..\\hdtex" };
+            foreach (string d in dirs)
+            {
+                try
+                {
+                    string p = Path.GetFullPath(Path.Combine(repo, d));
+                    if (!Directory.Exists(p)) continue;
+                    int n = Directory.GetFiles(p, "*.hd3").Length;
+                    if (n > 0) { folder = p; return n; }
+                }
+                catch (Exception) { }
+            }
+            return 0;
+        }
+
+        // a pack file: <16 hex digits>.hd3 (a texture) or .skp (one the pack leaves out)
+        static bool IsPackFile(string name)
+        {
+            if (name == null || name.Length != 20) return false;
+            if (!name.EndsWith(".hd3", StringComparison.OrdinalIgnoreCase) && !name.EndsWith(".skp", StringComparison.OrdinalIgnoreCase)) return false;
+            for (int i = 0; i < 16; i++) if (!Uri.IsHexDigit(name[i])) return false;
+            return true;
+        }
+
+        // (GitHub #166) "Add its zip": the HD pack's zip unpacked into <port>\hdtex, flat. Only the pack's files are
+        // taken, by file name (no path inside the zip is used), each written as .part and renamed, so a stopped run
+        // leaves no half file and the next run skips what is already there. On a worker thread: progress (0..1) and
+        // the end (null = done, else what went wrong) come back through the callbacks.
+        public static void AddZip(string zip, string repo, Action<double> progress, Action<string> done)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err = null;
+                try
+                {
+                    string dest = Path.Combine(repo, "hdtex");
+                    using (ZipArchive za = ZipFile.OpenRead(zip))
+                    {
+                        List<ZipArchiveEntry> take = new List<ZipArchiveEntry>();
+                        long bytes = 0, need = 0;
+                        foreach (ZipArchiveEntry e in za.Entries)
+                        {
+                            if (!IsPackFile(e.Name)) continue;
+                            take.Add(e); bytes += e.Length;
+                            FileInfo fi = new FileInfo(Path.Combine(dest, e.Name));
+                            if (!(fi.Exists && fi.Length == e.Length)) need += e.Length;
+                        }
+                        if (take.Count == 0) throw new IOException(Path.GetFileName(zip) + " has no HD textures in it (.hd3 files): is it the HD texture pack's zip?");
+                        string root = Path.GetPathRoot(Path.GetFullPath(repo));
+                        long free = new DriveInfo(root).AvailableFreeSpace;
+                        if (free < need + (256L << 20))
+                            throw new IOException(string.Format("the pack needs {0:0.0} GB free on {1}, there is {2:0.0} GB", need / 1073741824.0, root.TrimEnd('\\'), free / 1073741824.0));
+                        Directory.CreateDirectory(dest);
+                        long got = 0; int shown = -1;
+                        foreach (ZipArchiveEntry e in take)
+                        {
+                            string outPath = Path.Combine(dest, e.Name);
+                            FileInfo fi = new FileInfo(outPath);
+                            if (!(fi.Exists && fi.Length == e.Length))
+                            {
+                                string part = outPath + ".part";
+                                e.ExtractToFile(part, true);
+                                if (File.Exists(outPath)) File.Delete(outPath);
+                                File.Move(part, outPath);
+                            }
+                            got += e.Length;
+                            int pct = bytes > 0 ? (int)(got * 100 / bytes) : 100;
+                            if (pct != shown) { shown = pct; progress(pct / 100.0); }
+                        }
+                    }
+                }
+                catch (Exception ex) { err = ex.Message; }
+                done(err);
+            });
+        }
+
+        // settings.ini: PS3_HDTEX=1 / 0, kept with the player's other lines
+        public static bool Saved(string repo) { return IniOn(repo, "PS3_HDTEX", false); }
+        public static void Save(string repo, bool on) { IniSet(repo, "PS3_HDTEX", on); }
+
+        // a KEY=1 / KEY=0 line of settings.ini (unset = def), kept with the player's other lines
+        public static bool IniOn(string repo, string key, bool def)
+        {
+            try
+            {
+                if (repo == null) return def;
+                string p = Path.Combine(repo, "settings.ini");
+                if (!File.Exists(p)) return def;
+                foreach (string l in File.ReadAllLines(p))
+                    if (l.StartsWith(key + "=", StringComparison.Ordinal)) return l.Length > key.Length + 1 && l[key.Length + 1] != '0';
+            }
+            catch (Exception) { }
+            return def;
+        }
+        public static void IniSet(string repo, string key, bool on)
+        {
+            if (repo == null) return;
+            try
+            {
+                string p = Path.Combine(repo, "settings.ini");
+                var lines = File.Exists(p) ? new List<string>(File.ReadAllLines(p)) : new List<string>();
+                bool done = false;
+                for (int i = 0; i < lines.Count; i++)
+                    if (lines[i].StartsWith(key + "=", StringComparison.Ordinal)) { lines[i] = key + "=" + (on ? "1" : "0"); done = true; }
+                if (!done) lines.Add(key + "=" + (on ? "1" : "0"));
+                File.WriteAllLines(p, lines.ToArray());
+            }
+            catch (Exception) { }
+        }
+    }
+
     sealed class Pick
     {
         public string Path, Kind = "", Title = "", Text = "";
@@ -1109,6 +1412,7 @@ namespace Inf2Setup
                 case "BCES01143": case "BCES01144": return "Europe disc";
                 case "BCES01229": return "Turkey disc";
                 case "BCUS98125": return "USA disc";
+                case "BCAS20181": return "Asia disc";
                 case "NPUA80638": return "USA, PSN";
                 case "NPEA00318": return "Europe, PSN";
             }
@@ -1302,6 +1606,7 @@ namespace Inf2Setup
         {
             error = null;
             Blocked = false;
+            Trace = null;
             List<Row> rows = new List<Row>();
             try
             {
@@ -1340,9 +1645,12 @@ namespace Inf2Setup
                     rows.Add(r);
                 }
             }
-            catch (Exception ex) { error = ex.Message; }
+            catch (Exception ex) { error = Util.Describe(ex); Trace = Util.TraceLines(ex); }
             return rows;
         }
+
+        // the last RunOnce's exception, whole, for the log (GitHub #169)
+        public static volatile string[] Trace;
 
         static string Str(Dictionary<string, object> d, string k)
         {
@@ -1481,6 +1789,7 @@ namespace Inf2Setup
         {
             try
             {
+                if (update) Util.TestThrow("update");
                 Say("== [1/2] asking GitHub for the newest version");
                 string commit = Sha(Api("repos/" + Repo + "/commits/main"));
                 Say("  port " + commit + " (with its engine and port base)");
@@ -1507,7 +1816,9 @@ namespace Inf2Setup
             }
             catch (Exception ex)
             {
-                Say("error: " + (cancel ? "stopped" : ex.Message));
+                // (GitHub #169) the whole exception in the log first ("Copy log"), then its short form as the reason
+                if (!cancel) foreach (string l in Util.TraceLines(ex)) Say(l);
+                Say("error: " + (cancel ? "stopped" : Util.Describe(ex)));
                 exitCode = 1;
             }
             exited = true;
@@ -1681,9 +1992,11 @@ namespace Inf2Setup
             return string.IsNullOrEmpty(v) ? github : v.TrimEnd('/');
         }
 
-        HttpWebRequest Request(string url)
+        // direct: without the system's proxy (the second try after .NET itself failed, not the network: GitHub #169)
+        HttpWebRequest Request(string url, bool direct)
         {
             HttpWebRequest r = (HttpWebRequest)WebRequest.Create(url);
+            if (direct) r.Proxy = null;
             r.UserAgent = "inFAMOUS2-port-setup";
             r.Timeout = 60000; r.ReadWriteTimeout = 120000;
             return r;
@@ -1692,15 +2005,20 @@ namespace Inf2Setup
         // GitHub's API (no sign-in: 60 questions an hour per network, Setup asks 1)
         string Api(string path)
         {
+            bool direct = false;
             for (int attempt = 1; ; attempt++)
             {
                 try
                 {
-                    HttpWebRequest r = Request(Site("PORT_SETUP_API", "https://api.github.com") + "/" + path);
+                    Util.TestThrow("api");
+                    HttpWebRequest r = Request(Site("PORT_SETUP_API", "https://api.github.com") + "/" + path, direct);
                     r.Accept = "application/vnd.github+json";
                     using (WebResponse resp = r.GetResponse())
-                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                        return sr.ReadToEnd();
+                    using (Stream rs = resp.GetResponseStream())
+                    {
+                        if (rs == null) throw new IOException("GitHub sent an empty answer");
+                        using (StreamReader sr = new StreamReader(rs, Encoding.UTF8)) return sr.ReadToEnd();
+                    }
                 }
                 catch (WebException ex)
                 {
@@ -1709,6 +2027,17 @@ namespace Inf2Setup
                         throw new IOException("GitHub is limiting questions from this network right now. Wait a few minutes, then press Try again.");
                     if (attempt == 2 || cancel) throw new IOException("could not reach GitHub (" + ex.Message + "). Check the internet connection.");
                     Say("  GitHub: " + ex.Message + " -- trying once more");
+                    Thread.Sleep(3000);
+                }
+                catch (IOException) { throw; }
+                catch (Exception ex)
+                {
+                    // not the network's answer but .NET failing on the way (a broken proxy setting, a program that
+                    // filters connections): said with its type and stack, then tried once more without the proxy
+                    foreach (string l in Util.TraceLines(ex)) Say(l);
+                    if (attempt == 2 || cancel) throw new IOException("could not reach GitHub (" + Util.Describe(ex) + ") Check the internet connection, and any VPN, proxy or web filter.", ex);
+                    Say("  GitHub: " + Util.Describe(ex) + " -- trying once more, without the proxy");
+                    direct = true;
                     Thread.Sleep(3000);
                 }
             }
@@ -1725,12 +2054,13 @@ namespace Inf2Setup
         void Download(string url, string path, string what)
         {
             long start = doneBytes;
+            bool direct = false;
             for (int attempt = 1; ; attempt++)
             {
                 try
                 {
                     doneBytes = start;
-                    HttpWebRequest r = Request(url);
+                    HttpWebRequest r = Request(url, direct);
                     using (WebResponse resp = r.GetResponse())
                     using (Stream s = resp.GetResponseStream())
                     using (FileStream f = File.Create(path))
@@ -1756,8 +2086,10 @@ namespace Inf2Setup
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
-                    if (attempt == 2 || cancel) throw new IOException("downloading " + what + " failed (" + ex.Message + "). Check the internet connection.");
-                    Say("  " + what + ": " + ex.Message + " -- trying once more");
+                    bool bug = !(ex is IOException || ex is WebException || ex is UnauthorizedAccessException);
+                    if (bug) { foreach (string l in Util.TraceLines(ex)) Say(l); direct = true; }   // as in Api
+                    if (attempt == 2 || cancel) throw new IOException("downloading " + what + " failed (" + Util.Describe(ex) + "). Check the internet connection.", ex);
+                    Say("  " + what + ": " + Util.Describe(ex) + " -- trying once more" + (bug ? ", without the proxy" : ""));
                     Thread.Sleep(3000);
                 }
             }
@@ -1765,7 +2097,7 @@ namespace Inf2Setup
     }
 
     // Before Setup builds over an existing install: the player's saves, input.toml, config.local.json, settings.ini
-    // and the game as it is now (the engine + SDL2.dll + the game module), copied to saves-backup\setup-<time> in the
+    // and the game as it is now (the engine + SDL3.dll, or an older one's SDL2.dll + the game module), copied to saves-backup\setup-<time> in the
     // port's own folder (v0.6.0: nothing outside it). The newest 3 of these are kept. Afterwards, built or not, the
     // saves are copied back, and the old game too if the new one was not built.
     sealed class SaveBackup
@@ -1774,7 +2106,7 @@ namespace Inf2Setup
         public readonly int Files;
         readonly string repo;
         readonly DateTime takenUtc;
-        static readonly string[] GameFiles = { "Infamous2Recomp.exe", "SDL2.dll", "Infamous2Game.dll" };
+        static readonly string[] GameFiles = { "Infamous2Recomp.exe", "SDL3.dll", "SDL2.dll", "Infamous2Game.dll", "Infamous2Game_v2.dll", "nvngx_dlss.dll" };   // _v2: a processor without AVX2
 
         static string SaveDir(string repo) { return Path.Combine(repo, "game\\gamedata\\dev_hdd0\\home\\00000001\\savedata"); }
         static string BuildDir(string repo) { return Path.Combine(repo, "work\\port\\build"); }
@@ -1873,6 +2205,9 @@ namespace Inf2Setup
     //     (12 steps; the same exit codes and progress lines, "Training the build on your PC" while it plays).
     //     RPCS3 is optional, found the way Install finds it (--no-rpcs3: not used). No window: "progress <0..1> <text>" lines on stdout, the
     //     whole log in play\setup.log. --dry-run stops before the build (nothing is written but the log).
+    //     The launcher's forms --game=<path> / --rap=<file> / --disc-key=<file> work too; no --game = the folder's own
+    //     game\disc (keeps_copy); built already from this version, copy and options = "progress 1 Already built"; a wrong
+    //     pick = "wrong-input <id> <reason>" before the stop (README.md).
     //   Setup.exe --play [play.ps1's options]
     //     Play: tools\play.ps1 without a console window (-Fullscreen added in Big Picture mode). Its lines go
     //     to play\launcher.log with the end of the session's stderr.log; ends with the game's own exit code.
@@ -1896,7 +2231,7 @@ namespace Inf2Setup
             }
             catch (Exception ex)
             {
-                Write(ref stderr, true, "Setup.exe: " + ex.Message);
+                Write(ref stderr, true, "Setup.exe: " + Util.Describe(ex));
                 Log("== stopped: " + ex);
                 return opt.Prepare || opt.Update ? BuildFailed : PlayFailed;
             }
@@ -1969,9 +2304,23 @@ namespace Inf2Setup
             {
                 if (!first) return Stop(Busy, "Setup is already running in " + dir);
                 if (!Util.PortComplete(dir)) return Stop(NoPort, "the port's files are not next to Setup.exe in " + dir);
+                // No copy given: the one this folder keeps (game\disc: the build copies the game in), as --update does.
+                // RecompLauncher runs the step that way (keeps_copy) when the player's own copy is gone.
+                string own = Path.Combine(dir, "game\\disc");
+                bool fromOwn = string.IsNullOrEmpty(opt.Disc) && Util.IsDisc(own);
+                if (fromOwn) { opt.Disc = own; Log("no --game: the game this folder keeps (" + own + ")"); }
                 // the one pick: a game folder, a disc image (.iso) or a PSN package (.pkg)
                 string disc = !string.IsNullOrEmpty(opt.Disc) && File.Exists(opt.Disc) ? Path.GetFullPath(opt.Disc) : Util.NormalizeDisc(opt.Disc);
-                if (!Util.IsSource(disc)) return Stop(NotGameFolder, "no game in " + (opt.Disc ?? "(no --game given)") + ": " + Util.NotGameWhy(disc) + " (or give an .iso or a .pkg file)");
+                if (!Util.IsSource(disc)) return Wrong("game", NotGameFolder, "no game in " + (opt.Disc ?? "(no --game given)") + ": " + Util.NotGameWhy(disc) + " (or give an .iso or a .pkg file)");
+                // Built already, from this version of the port, this copy and these options: nothing to do. A launcher runs
+                // this step again after every update of the port and whenever an option changes (RecompLauncher's rule).
+                string with = BuiltWith(fromOwn ? null : disc, opt.Pgo);
+                if (!opt.DryRun && AlreadyBuilt(dir, with))
+                {
+                    Log("== already built from this version, this copy and these options (" + BuiltStamp(dir) + "): nothing to do");
+                    Say("progress 1 Already built");
+                    return 0;
+                }
                 // RPCS3 is optional: its update and firmware files are copied when it has them, else Sony's servers. A PSN
                 // copy inside an RPCS3 folder: that RPCS3 holds its license (GitHub #40)
                 string rpcs3 = opt.NoRpcs3 ? null : string.IsNullOrEmpty(opt.Rpcs3) ? (Util.Rpcs3OfGame(disc) ?? Util.FindRpcs3(dir, dir)) : opt.Rpcs3;
@@ -1987,9 +2336,15 @@ namespace Inf2Setup
                 foreach (Row r in rows)
                 {
                     if (r.Ok != false) continue;
-                    if (r.Name == "Disc key") return Stop(NeedsDiscKey, r.Detail + ": give it with --disc-key <file>");
-                    if (r.Name == "License (.rap)") return Stop(NeedsLicense, r.Detail + ": give it with --rap <file>");
-                    return Stop(CheckCode(r.Name), r.Name + ": " + r.Detail);
+                    if (r.Name == "Disc key")
+                        return Wrong("disckey", NeedsDiscKey, r.Detail + (ByLauncher() ? ". Choose the disc's .dkey or .ird file in the disc key row, then set up again"
+                                                                                       : ": give it with --disc-key <file>"));
+                    if (r.Name == "License (.rap)")
+                        return Wrong("rap", NeedsLicense, r.Detail + (ByLauncher() ? ". Choose your .rap license file in the license row, then set up again"
+                                                                                  : ": give it with --rap <file>"));
+                    int code = CheckCode(r.Name);
+                    if (code == NotGameFolder || code == NotThisGame) return Wrong("game", code, r.Name + ": " + r.Detail);
+                    return Stop(code, r.Name + ": " + r.Detail);
                 }
                 string cmd = Util.PowerShellFile(Path.Combine(dir, "tools\\setup_build.ps1"), false) +
                              " -Source " + Util.Arg(disc) + (rpcs3 != null ? " -Rpcs3 " + Util.Arg(rpcs3) : "") +
@@ -2003,14 +2358,51 @@ namespace Inf2Setup
                     Progress(1, "Dry run: the checks passed, nothing was built");
                     return 0;
                 }
-                return Build(dir, cmd);
+                return Build(dir, cmd, with);
             }
+        }
+
+        // Started by RecompLauncher (it sets RECOMPLAUNCHER=1 for the game and its setup step)
+        public static bool ByLauncher() { return Environment.GetEnvironmentVariable("RECOMPLAUNCHER") == "1"; }
+
+        // A file the player picked is wrong: "wrong-input <id> <reason>" sends RecompLauncher's Easy Setup back to that
+        // row (the ids are recomplauncher.json's inputs: game, rap, disckey). Other launchers show it as a plain line.
+        static int Wrong(string id, int code, string reason)
+        {
+            Say("wrong-input " + id + " " + reason);
+            return Stop(code, reason);
+        }
+
+        // what a build was made from (work\launcher-built-with.txt): the copy (null = the one this folder keeps, which
+        // matches any) and "Optimise for this PC"
+        static string BuiltWith(string source, bool pgo)
+        {
+            return "source=" + (source == null ? "" : Path.GetFullPath(source).TrimEnd('\\').ToLowerInvariant()) + "\npgo=" + (pgo ? "1" : "0");
+        }
+
+        static string BuiltWithFile(string dir) { return Path.Combine(dir, "work\\launcher-built-with.txt"); }
+
+        // The game is built, from the port version now in the folder (port-version.txt = work\launcher-built.txt), from
+        // this copy (or the one the folder keeps) and with the same options. Both stamps are written only after a build
+        // that worked, and removed before one starts (Build), so a build cut short never counts.
+        static bool AlreadyBuilt(string dir, string with)
+        {
+            try
+            {
+                string pv = Path.Combine(dir, "port-version.txt"), st = BuiltStamp(dir), wf = BuiltWithFile(dir);
+                if (!File.Exists(Util.BuiltExe(dir)) || !File.Exists(pv) || !File.Exists(st) || !File.Exists(wf)) return false;
+                if (VersionLines(pv) != VersionLines(st)) return false;
+                string[] had = File.ReadAllText(wf).Replace("\r", "").Trim().Split('\n'), now = with.Split('\n');
+                if (had.Length != 2 || had[1] != now[1]) return false;               // pgo
+                return now[0] == "source=" || had[0] == now[0];                      // the folder's own copy, or the same one
+            }
+            catch (Exception) { return false; }
         }
 
         // A MISS row of the checks (tools\setup_common.ps1 Get-SetupChecks) -> its exit code.
         static int CheckCode(string n)
         {
-            if (n == "64-bit Windows" || n == "CPU with AVX2" || n == "Vulkan graphics driver") return PcCannot;
+            if (n == "64-bit Windows" || n == "Processor" || n == "Vulkan graphics driver") return PcCannot;
             if (n == "Game disc folder" || n == "Game (digital)" || n == "Game folder" || n == "Game disc image" || n == "Game package (PSN)" || n == "Game files") return NotGameFolder;
             if (n.StartsWith("Game disc", StringComparison.Ordinal)) return NotThisGame;
             if (n == "Port folder's drive" || n == "Game folder's drive") return BadDrive;
@@ -2022,14 +2414,17 @@ namespace Inf2Setup
             return BuildFailed;
         }
 
-        static int Build(string dir, string cmd)
+        static int Build(string dir, string cmd, string with)
         {
+            // the stamps go first: a build cut short (the launcher ends this step's whole process tree) never looks finished
+            foreach (string f in new string[] { BuiltStamp(dir), BuiltWithFile(dir) })
+                try { if (File.Exists(f)) File.Delete(f); } catch (Exception) { }
             // over an existing game: the saves and the game as it is backed up first, as Install does
             SaveBackup backup = null;
             if (File.Exists(Util.BuiltExe(dir)))
             {
                 try { backup = new SaveBackup(dir); Log("saves backed up to " + backup.Dir + " (" + backup.Files + " files, and the game as it is)"); }
-                catch (Exception ex) { return Stop(BuildFailed, "Setup could not back up your saves (" + ex.Message + "), so it changed nothing"); }
+                catch (Exception ex) { Log("== " + ex); return Stop(BuildFailed, "Setup could not back up your saves (" + Util.Describe(ex) + "), so it changed nothing"); }
             }
             Util.RefreshPath();
             Native.KeepAwake(true);
@@ -2057,7 +2452,11 @@ namespace Inf2Setup
                 Thread.Sleep(250);
             }
             Log("[exit code " + j.ExitCode + "]");
-            bool built = j.ExitCode == 0 && p.SawDone && File.Exists(Util.BuiltExe(dir));
+            // (GitHub #40) the game program and its module there and not empty (antivirus may remove them)
+            List<string> gone = Util.MissingGameFiles(dir);
+            bool built = j.ExitCode == 0 && p.SawDone && gone.Count == 0;
+            if ((j.ExitCode == 0 && p.SawDone) || (p.FailReason != null && p.FailReason.StartsWith("antivirus:", StringComparison.Ordinal)))
+                if (gone.Count > 0) p.FailReason = Util.MissingGameHelp(dir, gone, false);
             if (backup != null)
             {
                 try { if (built) backup.DropGame(); else Log(backup.RestoreGame()); }
@@ -2072,6 +2471,7 @@ namespace Inf2Setup
                 string pv = Path.Combine(dir, "port-version.txt"), st = BuiltStamp(dir);
                 if (File.Exists(pv)) File.Copy(pv, st, true);
                 else if (File.Exists(st)) File.Delete(st);
+                File.WriteAllText(BuiltWithFile(dir), with + "\n");
             }
             catch (Exception) { }
             Log("== ready to play");
@@ -2085,7 +2485,7 @@ namespace Inf2Setup
         // (MainForm.StepWeight / StepWeightPgo, SubNames, SubWeight): 10 steps, or 12 with -Pgo (--pgo).
         sealed class BuildProgress
         {
-            // (v0.6.0) step 2 = the port's tools (48 MB), step 3 = the game copied in + Sony's update and firmware (433 MB)
+            // (v0.6.0) step 2 = the port's tools (110 MB), step 3 = the game copied in + Sony's update and firmware (433 MB)
             static readonly double[] StepWeight = { 0, 1, 4, 25, 1, 0, 0, 1, 66, 1, 1 };
             static readonly double[] StepWeightPgo = { 0, 1, 3, 17, 1, 0, 0, 1, 30, 25, 20, 1, 1 };
             static readonly string[] StepText = { "", "Checking your PC and your game", "Downloading the port's tools",
@@ -2295,7 +2695,10 @@ namespace Inf2Setup
                               Environment.GetEnvironmentVariable("RECOMPLAUNCHER_VERSION") ?? "-", Environment.GetEnvironmentVariable("RECOMPLAUNCHER_MODE") ?? "-"));
             // RecompLauncher updates this copy from the releases itself: play.ps1 then asks GitHub nothing (update_check.ps1)
             Environment.SetEnvironmentVariable("PS3_PORT_LAUNCHER", "recomplauncher");
-            if (!File.Exists(Util.BuiltExe(repo))) return Stop(NotBuilt, "the game is not built yet (" + Util.BuiltExe(repo) + ")");
+            List<string> goneNow = Util.MissingGameFiles(repo);
+            if (goneNow.Count > 0)   // (GitHub #40) built once (Setup's stamp), gone now: antivirus, most likely
+                return Stop(NotBuilt, File.Exists(BuiltStamp(repo)) ? Util.MissingGameHelp(repo, goneNow, false)
+                                                                    : "the game is not built yet (" + Util.BuiltExe(repo) + ")");
             // an update of the port arrived after this game was built: it still plays, the log says so
             try
             {
@@ -2446,32 +2849,26 @@ namespace Inf2Setup
             g.Clear(Parent != null ? Parent.BackColor : Theme.Bg);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             bool cue = Focused && ShowFocusCues && Enabled;
-            Color fill, border = Color.Empty, fore;
+            float k = Theme.Scale, sh = kind == Kind.Primary ? 4 * k : 3 * k, off = down ? sh * 0.6f : 0;
+            RectangleF r = new RectangleF(1 + off, 1 + off, Width - 2 - sh, Height - 2 - sh);
+            Color fill, fore;
             if (kind == Kind.Primary)
             {
-                fill = !Enabled ? Theme.Card : down ? Theme.AccentDown : hover ? Theme.AccentHover : Theme.Accent;
-                fore = Enabled ? Theme.Ink : Theme.Dim;
+                fill = !Enabled ? Color.FromArgb(170, 160, 150) : down ? Theme.AccentDown : hover ? Comic.RedHot : Comic.Red;
+                fore = Color.White;
             }
             else
             {
-                fill = down ? Theme.SelBg : hover ? Theme.CardHi : Theme.Card;
-                border = hover || cue ? Theme.Accent : Theme.Line;
-                fore = hover ? Theme.AccentHi : Theme.Text;
+                fill = !Enabled ? Color.FromArgb(120, 120, 120) : down ? Theme.AccentDown : hover ? Comic.Red : Comic.Ink;
+                fore = hover && Enabled ? Color.White : Comic.Yellow;
             }
-            RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            using (GraphicsPath p = Theme.Round(r, Theme.S(kind == Kind.Primary ? 12 : 7)))
-            {
-                using (SolidBrush b = new SolidBrush(fill)) g.FillPath(b, p);
-                if (border != Color.Empty) using (Pen pen = new Pen(border, Math.Max(1f, Theme.Scale))) g.DrawPath(pen, p);
-            }
-            if (cue && kind == Kind.Primary)
-            {
-                float d = Theme.S(4);
-                using (GraphicsPath p = Theme.Round(new RectangleF(d, d, Width - 2 * d - 1, Height - 2 * d - 1), Theme.S(9)))
-                using (Pen pen = new Pen(Theme.Ink, Math.Max(1f, Theme.Scale)))
-                    g.DrawPath(pen, p);
-            }
-            TextRenderer.DrawText(g, Text, Font, ClientRectangle, fore,
+            using (SolidBrush ib = new SolidBrush(Comic.Ink)) g.FillRectangle(ib, 1 + sh, 1 + sh, r.Width, r.Height);
+            using (SolidBrush b = new SolidBrush(fill)) g.FillRectangle(b, r);
+            using (Pen pen = new Pen(Comic.Ink, Math.Max(1.5f, 2.5f * k))) g.DrawRectangle(pen, r.X + 1.25f * k, r.Y + 1.25f * k, r.Width - 2.5f * k, r.Height - 2.5f * k);
+            if (cue)
+                using (Pen pen = new Pen(Comic.Yellow, Math.Max(1f, 1.5f * k)) { DashStyle = DashStyle.Dash })
+                    g.DrawRectangle(pen, r.X + 5 * k, r.Y + 5 * k, r.Width - 10 * k, r.Height - 10 * k);
+            TextRenderer.DrawText(g, Text.ToUpperInvariant(), Font, Rectangle.Round(r), fore,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
     }
@@ -2498,59 +2895,26 @@ namespace Inf2Setup
                 if (Math.Abs(v - frac) > 0.0005) { frac = v; Invalidate(); }
             }
         }
-        public bool Running { get { return running; } set { running = value; Invalidate(); } }
+        public bool Running { get { return running; } set { bool c = running != value; running = value; Invalidate(); if (c && RunningChanged != null) RunningChanged(this, EventArgs.Empty); } }
         public bool Animating { get { return running; } }
+        public event EventHandler RunningChanged;
 
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            g.Clear(Parent != null ? Parent.BackColor : Theme.Bg);
+            g.Clear(Color.White);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            float h = Height - 1f, rad = h / 2;
-            RectangleF track = new RectangleF(0, 0, Width - 1f, h);
-            using (GraphicsPath p = Theme.Round(track, rad))
-            {
-                using (SolidBrush b = new SolidBrush(Theme.Card)) g.FillPath(b, p);
-                using (Pen pen = new Pen(Theme.Line)) g.DrawPath(pen, p);
-            }
-            float fw = (float)(track.Width * frac);
-            if (frac > 0 && fw < h) fw = h;
-            Color fill = Theme.Accent;
-            if (fw > 0)
-            {
-                using (GraphicsPath p = Theme.Round(new RectangleF(0, 0, fw, h), rad))
-                {
-                    Color dark = Color.FromArgb(fill.R * 45 / 100, fill.G * 45 / 100, fill.B * 45 / 100);
-                    using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(0, 0, Math.Max(2f, fw), h), dark, fill, LinearGradientMode.Horizontal))
-                        g.FillPath(b, p);
-                    if (running)
-                    {
-                        // a light band sweeping along the filled part: it is alive
-                        float band = Math.Max(h * 4, 70 * Theme.Scale);
-                        float x = (Anim.Frame * 7f * Theme.Scale) % (fw + band) - band;
-                        RectangleF br = new RectangleF(x, 0, band, h);
-                        using (LinearGradientBrush lb = new LinearGradientBrush(br, Color.Transparent, Color.Transparent, LinearGradientMode.Horizontal))
-                        {
-                            ColorBlend cb = new ColorBlend(3);
-                            cb.Colors = new Color[] { Color.FromArgb(0, 255, 255, 255), Color.FromArgb(95, 255, 255, 255), Color.FromArgb(0, 255, 255, 255) };
-                            cb.Positions = new float[] { 0f, 0.5f, 1f };
-                            lb.InterpolationColors = cb;
-                            Region old = g.Clip;
-                            g.SetClip(p);
-                            g.FillRectangle(lb, br);
-                            g.Clip = old;
-                            old.Dispose();
-                        }
-                    }
-                }
-            }
-            else if (running)
+            float k = Theme.Scale;
+            g.ScaleTransform(k, k);
+            RectangleF r = new RectangleF(1.5f, 1.5f, Width / k - 3, Height / k - 3);
+            float phase = running ? Anim.Frame * 0.8f : 0;
+            Comic.Bar(g, r, frac, phase);
+            if (running && frac < 0.01)
             {
                 // nothing done yet: a short block gliding along the track
-                float bw = track.Width / 5;
-                float x = (Anim.Frame * 6f * Theme.Scale) % (track.Width + bw) - bw;
-                RectangleF br = RectangleF.Intersect(new RectangleF(x, 0, bw, h), track);
-                if (br.Width > 2) using (GraphicsPath p = Theme.Round(br, rad)) using (SolidBrush b = new SolidBrush(fill)) g.FillPath(b, p);
+                float bw = r.Width / 5, x = (Anim.Frame * 6f) % (r.Width + bw) - bw;
+                RectangleF br = RectangleF.Intersect(new RectangleF(r.X + x, r.Y + 1.5f, bw, r.Height - 3), r);
+                if (br.Width > 1) using (SolidBrush b = new SolidBrush(Comic.Blue)) g.FillRectangle(b, br);
             }
         }
     }
@@ -2620,7 +2984,7 @@ namespace Inf2Setup
             return l;
         }
 
-        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Native.DarkTitle(Handle, Theme.Bg); }
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Native.DarkTitle(Handle, Comic.Ink); }
 
         void Browse()
         {
@@ -2658,7 +3022,8 @@ namespace Inf2Setup
     sealed class MainForm : Form
     {
         public const string Title = "inFAMOUS 2 PC port - Setup";
-        public const int BaseW = 640, BaseH = 590, LogH = 240;
+        // the launcher's frame (Comic.cs, Launcher.cs): the art on the left, the paper page on the right (design px)
+        public const int BaseW = 1100, BaseH = 640, LogH = 200, SideW = 600;
         const string IssuesUrl = "https://github.com/SamiEnazi/infamous2-port/issues/new";
         const string Intro = "Builds the game from your copy in about 15 minutes. Nothing is installed on Windows.";
 
@@ -2678,13 +3043,30 @@ namespace Inf2Setup
         volatile bool searching;
         public int ExitCode;
 
-        readonly FlatBtn big;
+        readonly BurstBtn big;
         readonly Bar bar;
-        readonly Label status, line, pickHead, pickLine;
-        readonly LinkLabel pickFolder, pickFile;
+        readonly CaptionBox status, line;   // on the art: the work's step (with the bar), the narration / the trouble
+        readonly ComicSide side;
+        readonly Label pickLine;
+        readonly ComicTag pickHead, optHead;
+        readonly FlatBtn pickFolder, pickFile;
+        // the player's own art (LauncherArt): the left side's picture, the logo, the page's panels; never shipped
+        Bitmap artBack, artLogo, artEyes, artBeast, artZeke;
+        string artFrom;                  // the game folder the art came (or is coming) from
+        string artDisk;                  // the install whose work\launcher_art is shown
+        bool artBusy;
+        volatile bool artStop;
         readonly LinkLabel license, details, copyLog, again;
         readonly CheckBox pgoBox;        // "Optimise for this PC": setup_build.ps1 -Pgo
         readonly Label pgoNote;
+        readonly CheckBox hdBox;         // (hdtex) "HD texture pack": PS3_HDTEX in settings.ini
+        readonly Label hdNote;
+        readonly LinkLabel hdPack;       // (GitHub #166) the pack itself: found (where), or "Download it" / "Add its zip"
+        string hdZip;                    //   a pack zip given before the port is installed: added when the install ends
+        bool hdBusy; int hdPct;          //   its zip being unpacked
+        const string HdUrl = "https://github.com/SamiEnazi/infamous2-port#hd-texture-pack-support";
+        readonly CheckBox dcBox;        // (privacy) "Show what I'm playing on Discord": PS3_DISCORD in settings.ini
+        readonly CheckBox upBox;         // (privacy) "Check GitHub for updates": PS3_UPDATE_CHECK in settings.ini
         readonly TextBox logBox;
         readonly System.Windows.Forms.Timer pump, anim;
         bool showLog, forceClose;
@@ -2727,42 +3109,53 @@ namespace Inf2Setup
             ClientSize = new Size(S(BaseW), S(BaseH));
             int cw = ClientSize.Width;
 
-            Logo logo = new Logo(Res.Logo(dir));
-            logo.Size = new Size(S(80), S(80));
-            logo.Location = new Point((cw - logo.Width) / 2, S(22));
-            Label title = Center("inFAMOUS 2", Theme.H1, Theme.Text, S(106), S(50));
-            Label sub = Center("PC port", Theme.Body, Theme.Accent, S(154), S(24));
-
-            // the one pick: the game's folder, a disc image or a PSN package; a button each, or dropped on the window
-            pickHead = Center("Your game", Theme.Bold, Theme.Text, S(192), S(24));
-            pickLine = Center("Drop its folder, its .iso or its .pkg file on this window, or choose it:", Theme.Body, Theme.Dim, S(216), S(46));
-            pickFolder = Theme.Link("Choose a folder", Theme.Body);
-            pickFile = Theme.Link("Choose an .iso or .pkg file", Theme.Body);
-            int lw = pickFolder.PreferredWidth + S(30) + pickFile.PreferredWidth, lx = (cw - lw) / 2;
-            pickFolder.Location = new Point(lx, S(264));
-            pickFile.Location = new Point(lx + pickFolder.PreferredWidth + S(30), S(264));
-            pickFolder.LinkClicked += delegate { ChooseFolder(); };
-            pickFile.LinkClicked += delegate { ChooseFile(); };
-
-            big = new FlatBtn("Install", Kind.Primary, Theme.BtnHuge);
-            big.Size = new Size(S(330), S(76));
-            big.Location = new Point((cw - big.Width) / 2, S(302));
+            float k = Theme.Scale;
+            // the left side: the art, the captions, the burst
+            side = new ComicSide(k);
+            side.Bounds = new Rectangle(0, 0, S(SideW), S(BaseH));
+            line = new CaptionBox(k, Comic.Yellow, -1.5f);
+            line.Width = S(350);
+            line.Text = Intro;
+            status = new CaptionBox(k, Color.White, 1f);
+            status.Width = S(350);
+            bar = new Bar();
+            status.Hold(bar);
+            line.Resized += delegate { PlaceCaptions(); };
+            status.Resized += delegate { PlaceCaptions(); };
+            line.VisibleChanged += delegate { PlaceCaptions(); };
+            status.VisibleChanged += delegate { PlaceCaptions(); };
+            big = new BurstBtn(k);
+            big.Text = "Install";
+            big.Bounds = new Rectangle(S(366), S(420), S(228), S(206));
             big.Name = "install";
             big.Click += delegate { OnBig(); };
-            bar = new Bar();
-            bar.Size = new Size(S(460), S(18));
-            bar.Location = new Point((cw - bar.Width) / 2, S(322));
-            bar.Visible = false;
-            status = Center("", Theme.Bold, Theme.Text, S(352), S(28));
-            line = Center(Intro, Theme.Body, Theme.Dim, S(392), S(70));
+            side.Controls.AddRange(new Control[] { line, status, big });
+
+            // the page: the one pick (the game's folder, a disc image or a PSN package; a button each, or dropped on the
+            // window), then the options
+            const int px0 = SideW + 30, pw0 = BaseW - SideW - 66;
+            pickHead = SectionTag("Your game", px0 + 4, 132);
+            pickLine = new Label();
+            pickLine.AutoSize = false; pickLine.UseMnemonic = false; pickLine.Font = Theme.Body; pickLine.ForeColor = Theme.Text;
+            pickLine.Text = "Drop its folder, its .iso or its .pkg file on this window, or choose it:";
+            pickLine.Bounds = new Rectangle(S(px0 + 16), S(170), S(pw0 - 32), S(62));
+            pickFolder = new FlatBtn("Choose a folder", Kind.Secondary, Theme.Btn);
+            pickFolder.Bounds = new Rectangle(S(px0 + 16), S(238), S(176), S(38));
+            pickFile = new FlatBtn("Choose an .iso or .pkg", Kind.Secondary, Theme.Btn);
+            pickFile.Bounds = new Rectangle(S(px0 + 204), S(238), S(220), S(38));
+            pickFolder.Click += delegate { ChooseFolder(); };
+            pickFile.Click += delegate { ChooseFile(); };
+            optHead = SectionTag("Options", px0 + 4, 306);
             // (no license to accept any more: nothing of Microsoft's is downloaded)
-            license = Theme.Link("Downloads about 48 MB of the port's tools from GitHub, and your game's update from Sony", Theme.Small);
+            license = Theme.Link("Downloads about 110 MB of the port's tools from GitHub, and your game's update from Sony", Theme.Small);
             license.LinkArea = new LinkArea(0, 0);
-            license.Location = new Point((cw - license.PreferredWidth) / 2, S(520));
+            license.AutoSize = false;
+            license.Bounds = new Rectangle(S(px0), S(560), S(pw0), S(40));
+            license.TextAlign = ContentAlignment.TopCenter;
 
             // "Optimise for this PC" (profile-guided optimisation trained here): on unless it was turned
             // off for this folder before (work\setup-no-pgo) or --no-pgo
-            pgoBox = new CheckBox();
+            pgoBox = new ComicCheck();
             pgoBox.Text = "Optimise for this PC";
             pgoBox.Font = Theme.Body; pgoBox.ForeColor = Theme.Text; pgoBox.BackColor = Theme.Bg;
             pgoBox.FlatStyle = FlatStyle.Flat;
@@ -2774,21 +3167,65 @@ namespace Inf2Setup
             pgoBox.Checked = !o.NoPgo && !(repo != null && File.Exists(NoPgoMark(repo)));
             pgoNote = new Label();
             pgoNote.AutoSize = true; pgoNote.UseMnemonic = false; pgoNote.Font = Theme.Small; pgoNote.ForeColor = Theme.Dim;
-            pgoNote.Text = "a faster game; adds about 10 min: Setup plays it by itself once";
-            int pw = pgoBox.PreferredSize.Width, nw = pgoNote.PreferredWidth, px = Math.Max(S(14), (cw - pw - S(6) - nw) / 2);
-            pgoBox.Location = new Point(px, S(476));
-            pgoNote.Location = new Point(px + pw + S(6), S(476) + (pgoBox.PreferredSize.Height - pgoNote.PreferredHeight) / 2);
-            pgoNote.Click += delegate { pgoBox.Checked = !pgoBox.Checked; };
+            // (2026-12-07) no box any more: the game module is always compiled with the release's profile (trained once on
+            // the port's PC, shipped with the engine), so nothing plays by itself here and there is nothing to choose
+            pgoNote.Text = "Optimised build: always on, nothing plays by itself during Setup";
+            pgoBox.Location = new Point(S(px0 + 14), S(332));
+            pgoNote.Location = new Point(S(px0 + 14), S(340));
+
+            // (hdtex) "HD texture pack": use the pack in <port>\hdtex (a separate download); the sign says what this PC can do
+            hdBox = new ComicCheck();
+            hdBox.Text = "Use the HD texture pack";
+            hdBox.Font = Theme.Body; hdBox.ForeColor = Theme.Text; hdBox.BackColor = Theme.Bg;
+            hdBox.FlatStyle = FlatStyle.Flat;
+            hdBox.FlatAppearance.BorderColor = Theme.Dim;
+            hdBox.FlatAppearance.CheckedBackColor = Theme.Bg;
+            hdBox.FlatAppearance.MouseOverBackColor = Theme.Bg;
+            hdBox.FlatAppearance.MouseDownBackColor = Theme.Bg;
+            hdBox.AutoSize = true; hdBox.UseMnemonic = false; hdBox.Cursor = Cursors.Hand;
+            hdBox.Checked = HdCheck.Saved(repo);
+            string hdWhy;
+            int hdV = HdCheck.Verdict(repo ?? dir, out hdWhy);
+            hdNote = new Label();
+            hdNote.AutoSize = true; hdNote.UseMnemonic = false; hdNote.Font = Theme.Small;
+            hdNote.ForeColor = hdV == 2 ? Comic.GreenInk : hdV == 1 ? Comic.AmberInk : Comic.RedInk;
+            hdNote.Text = (hdV == 2 ? "\u2713 " : hdV == 1 ? "\u26A0 " : "\u2717 ") + hdWhy;
+            hdBox.Location = new Point(S(px0 + 14), S(390));
+            hdNote.AutoSize = false;
+            hdNote.Bounds = new Rectangle(S(px0 + 46), S(416), S(pw0 - 60), S(22));
+            hdNote.Click += delegate { hdBox.Checked = !hdBox.Checked; };
+            // (GitHub #166) the switch shows on an existing install too (the Done page): saved at once there
+            hdBox.CheckedChanged += delegate { if (state != State.Working && repo != null && Util.HasPort(repo)) HdCheck.Save(repo, hdBox.Checked); };
+            // (GitHub #152 #166) the pack is a separate download: where it was found, or how to get it in
+            hdPack = Theme.Link("", Theme.Small);
+            hdPack.AutoSize = false;
+            hdPack.Bounds = new Rectangle(S(px0 + 46), S(440), S(pw0 - 60), S(40));
+            hdPack.LinkClicked += delegate (object s, LinkLabelLinkClickedEventArgs e)
+            {
+                string what = e.Link.LinkData as string;
+                if (what == "get") Util.OpenUrl(HdUrl);
+                else if (what == "add") ChooseHdZip();
+            };
+            HdShow();
+
+            // (privacy; the code signing policy in README.md) the only two things the game sends out by itself, said
+            // here with their switches before anything is installed (F2 -> About / Update change them later):
+            // Discord Rich Presence (libs/misc/ps3_discord.c: the Discord app on this PC shows the game, the karma and
+            // the time played) and the update check (tools/update_check.ps1: asks GitHub for the newest release).
+            dcBox = PrivacyBox("Show what I'm playing on Discord", HdCheck.IniOn(repo, "PS3_DISCORD", true));
+            upBox = PrivacyBox("Check GitHub for updates", HdCheck.IniOn(repo, "PS3_UPDATE_CHECK", true));
+            dcBox.Location = new Point(S(px0 + 14), S(488));
+            upBox.Location = new Point(S(px0 + 14), S(516));
 
             details = Theme.Link("Details", Theme.Small);
-            details.Location = new Point(S(18), S(BaseH) - S(32));
+            details.Location = new Point(S(px0), S(BaseH) - S(30));
             details.LinkClicked += delegate { ToggleLog(); };
             copyLog = Theme.Link("Copy log", Theme.Small);
             copyLog.Location = new Point(details.Left + TextRenderer.MeasureText("Hide details", Theme.Small).Width + S(16), details.Top);
             copyLog.LinkClicked += delegate { CopyLog(); };
             copyLog.Visible = false;
             again = Theme.Link("Update to the latest version", Theme.Small);
-            again.Location = new Point(cw - S(18) - again.PreferredWidth, details.Top);
+            again.Location = new Point(cw - S(30) - again.PreferredWidth, details.Top);
             again.LinkClicked += delegate { Install(); };
             again.Visible = false;
 
@@ -2796,19 +3233,18 @@ namespace Inf2Setup
             logBox.Multiline = true; logBox.ReadOnly = true; logBox.ScrollBars = ScrollBars.Vertical; logBox.WordWrap = true;
             logBox.BorderStyle = BorderStyle.None;
             logBox.BackColor = Theme.LogBg; logBox.ForeColor = Color.FromArgb(190, 200, 215); logBox.Font = Theme.Mono;
-            logBox.Location = new Point(S(14), S(BaseH));
-            logBox.Size = new Size(cw - S(28), S(LogH) - S(14));
+            logBox.Location = new Point(S(14), S(BaseH) + S(10));
+            logBox.Size = new Size(cw - S(28), S(LogH) - S(24));
 
-            Controls.AddRange(new Control[] { logo, title, sub, pickHead, pickLine, pickFolder, pickFile, big, bar, status, line, pgoBox, pgoNote, license, details, copyLog, again, logBox });
+            Controls.AddRange(new Control[] { side, pickHead, pickLine, pickFolder, pickFile, optHead, pgoBox, pgoNote, hdBox, hdNote, hdPack, dcBox, upBox, license, details, copyLog, again, logBox });
             AcceptButton = big;
-            // dropped anywhere on the window (each control takes it, not only the bare form)
+            // dropped anywhere on the window (each control takes it, not only the bare form; the art's too)
             AllowDrop = true;
             DragEnter += OnDragEnter; DragDrop += OnDragDrop;
-            foreach (Control c in Controls)
-            {
-                if (c == logBox) continue;
-                c.AllowDrop = true; c.DragEnter += OnDragEnter; c.DragDrop += OnDragDrop;
-            }
+            Droppable(Controls);
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+            line.Fit(); status.Fit();
+            PlaceCaptions();
 
             pump = new System.Windows.Forms.Timer();
             pump.Interval = 200;
@@ -2820,19 +3256,84 @@ namespace Inf2Setup
             anim.Start();
         }
 
-        Label Center(string text, Font f, Color c, int y, int h)
+        // a section's yellow tag on the page (design px)
+        ComicTag SectionTag(string text, int x, int y)
         {
-            Label l = new Label();
-            l.AutoSize = false; l.UseMnemonic = false; l.Font = f; l.ForeColor = c; l.Text = text;
-            l.TextAlign = ContentAlignment.MiddleCenter;
-            l.Location = new Point(S(30), y); l.Size = new Size(ClientSize.Width - S(60), h);
+            ComicTag l = new ComicTag();
+            l.Dpi = Theme.Scale; l.Font = Theme.H2; l.ForeColor = Comic.Ink; l.BackColor = Comic.Yellow;
+            l.Text = text.ToUpperInvariant();
+            l.Location = new Point(S(x), S(y));
             return l;
+        }
+
+        void Droppable(Control.ControlCollection cs)
+        {
+            foreach (Control c in cs)
+            {
+                if (c == logBox) continue;
+                c.AllowDrop = true; c.DragEnter += OnDragEnter; c.DragDrop += OnDragDrop;
+                Droppable(c.Controls);
+            }
+        }
+
+        // the captions from the bottom of the art up: the work's (white, with the bar), then the narration's
+        void PlaceCaptions()
+        {
+            if (side == null || line == null || status == null) return;
+            int bottom = S(BaseH - 8);
+            if (status.Visible && status.Height > 0) { status.Location = new Point(S(22), bottom - status.Height); bottom = status.Top + S(6); }
+            line.Location = new Point(S(22), bottom - line.Height);
+            side.Invalidate(true);
+        }
+
+        // The page's comic panels: an ink frame with a hard shadow around each group of controls that shows, and the
+        // art's stills when there are some (none before the player's game is known).
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (showLog) using (SolidBrush lb = new SolidBrush(Theme.LogBg)) g.FillRectangle(lb, 0, S(BaseH), ClientSize.Width, ClientSize.Height - S(BaseH));
+            using (SolidBrush ib = new SolidBrush(Comic.Ink)) g.FillRectangle(ib, S(SideW), 0, S(6), S(BaseH));
+            Frame(g, pickHead, pickLine, pickFolder, pickFile);
+            Frame(g, optHead, pgoBox, pgoNote, hdBox, hdNote, hdPack, dcBox, upBox);
+            GraphicsState st = g.Save();
+            g.ScaleTransform(Theme.Scale, Theme.Scale);
+            if (artEyes != null || artBeast != null)
+            {
+                Comic.Panel(g, artEyes, new Rectangle(SideW + 26, 14, 214, 100), -2f);
+                Comic.Panel(g, artBeast, new Rectangle(SideW + 256, 24, 214, 90), 1.5f);
+            }
+            else
+            {
+                using (Font f = Fonts.Px(Fonts.Head, 30f, FontStyle.Regular))
+                using (SolidBrush ib = new SolidBrush(Comic.Ink))
+                    g.DrawString(state == State.Done ? "Ready to play" : state == State.Working ? "Building your game" : "Built from your own game",
+                                 f, ib, SideW + 30, 44, StringFormat.GenericTypographic);
+            }
+            if (state == State.Working && artZeke != null) Comic.Panel(g, artZeke, new Rectangle(SideW + 30, 316, 436, 200), -1f);
+            if (state == State.Done && artZeke != null) Comic.Panel(g, artZeke, new Rectangle(SideW + 30, 352, 436, 196), -1f);
+            g.Restore(st);
+        }
+
+        void Frame(Graphics g, Control head, params Control[] cs)
+        {
+            Rectangle u = Rectangle.Empty;
+            foreach (Control c in cs) if (c.Visible) u = u.IsEmpty ? c.Bounds : Rectangle.Union(u, c.Bounds);
+            if (u.IsEmpty) return;
+            int x0 = S(SideW + 30), x1 = ClientSize.Width - S(30);
+            Rectangle r = new Rectangle(x0, (head.Visible ? head.Top + head.Height / 2 : u.Top - S(16)), x1 - x0, 0);
+            r.Height = u.Bottom + S(14) - r.Y;
+            float k = Theme.Scale;
+            using (SolidBrush ib = new SolidBrush(Comic.Ink)) g.FillRectangle(ib, r.X + 5 * k, r.Y + 5 * k, r.Width, r.Height);
+            using (SolidBrush pb = new SolidBrush(Theme.Bg)) g.FillRectangle(pb, r);
+            using (Pen pen = new Pen(Comic.Ink, 3 * k)) g.DrawRectangle(pen, r.X + 1.5f * k, r.Y + 1.5f * k, r.Width - 3 * k, r.Height - 3 * k);
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            Native.DarkTitle(Handle, Theme.Bg);
+            Native.DarkTitle(Handle, Comic.Ink);
         }
 
         protected override void OnShown(EventArgs e)
@@ -2842,11 +3343,24 @@ namespace Inf2Setup
             if (opt.Page == "done" || (built && !opt.TestBuild)) SetState(State.Done);
             else SetState(State.Start);
             if (opt.Page == "done") return;
+            // --page working | failed: those screens with made-up text, for screenshots (nothing runs)
+            if (opt.Page == "working")
+            {
+                SetState(State.Working);
+                status.Text = "Step 8 of 10: Recompiling the city";
+                bar.Value = 0.42;
+                line.Text = "compile: 1,204 of 2,980 files · about 9 min left";
+                line.Visible = true;
+                UpdateArt();
+                return;
+            }
+            if (opt.Page == "failed") { Fail("The download stopped. Check the internet connection, then press Try again."); UpdateArt(); return; }
             if (opt.Page == "ask") { Ask(false, "Show Setup your inFAMOUS 2 game folder: the one that holds PS3_GAME."); return; }
             // the pick: given (--disc), an install's own game (game\\disc), else RPCS3's game list when it finds one
             string pre = opt.Disc;
             if (pre == null && repo != null && Util.IsDisc(Path.Combine(repo, "game\\disc"))) pre = Path.Combine(repo, "game\\disc");
             if (pre != null) SetPick(pre);
+            UpdateArt();
             // look for RPCS3 now (optional: its game list finds the game, and its files save a download)
             if (opt.Rpcs3 == null && !opt.NoRpcs3)
             {
@@ -2872,7 +3386,7 @@ namespace Inf2Setup
             state = s;
             bool work = s == State.Working;
             big.Visible = !work;
-            big.Text = s == State.Done ? "Play" : s == State.Failed ? "Try again" : "Install";
+            big.Text = s == State.Done ? "Play" : s == State.Failed ? "Try again" : repo != null && Util.HasPort(repo) ? "Update" : "Install";
             bar.Visible = work;
             bar.Running = work;
             status.Visible = work || s == State.Done;
@@ -2881,17 +3395,30 @@ namespace Inf2Setup
             if (s == State.Start) { line.Text = Intro; line.ForeColor = Theme.Dim; }
             if (s == State.Done)
             {
-                line.Text = (pgoUsed ? "Ready to play, optimised for this PC." : "Ready to play.") + PgoLine() +
+                line.Text = (pgoUsed ? "Ready to play, optimised." : "Ready to play.") + PgoLine() +
                             (gitClone ? " (A git clone: git pull gets the newest code.)" : "");
                 line.ForeColor = Theme.Dim;
             }
             license.Visible = s == State.Start || s == State.Failed;
-            pgoBox.Visible = pgoNote.Visible = s == State.Start || s == State.Failed;
+            pgoBox.Visible = false;   // (2026-12-07) always on: no box
+            pgoNote.Visible = s == State.Start || s == State.Failed;
+            hdBox.Visible = hdNote.Visible = hdPack.Visible = !work;   // (GitHub #166) on an existing install's page too
+            HdShow();
+            dcBox.Visible = upBox.Visible = s == State.Start || s == State.Failed;
             pickHead.Visible = pickLine.Visible = s != State.Done;
             pickFolder.Visible = pickFile.Visible = s == State.Start || s == State.Failed;
+            optHead.Visible = !work;
+            optHead.Text = s == State.Done ? "HD TEXTURE PACK" : "OPTIONS";
+            // the Done page has only the HD pack's rows: up under the panels
+            int up = s == State.Done ? S(174) : 0;
+            optHead.Top = S(306) - up; hdBox.Top = S(390) - up - S(32); hdNote.Top = S(416) - up - S(32); hdPack.Top = S(440) - up - S(32);
+            if (s != State.Done) { hdBox.Top = S(390); hdNote.Top = S(416); hdPack.Top = S(440); }
             copyLog.Visible = s == State.Failed;
             again.Visible = s == State.Done && !opt.TestBuild;
             Text = Title;
+            if (s == State.Done) UpdateArt();
+            PlaceCaptions();
+            Invalidate();
             if (!work && big.Visible) big.Focus();
         }
 
@@ -2909,6 +3436,97 @@ namespace Inf2Setup
             pickLine.ForeColor = p.Ok ? Theme.Text : Theme.Bad;
             disc = p.Ok ? p.Path : null;
             if (p.Ok && state == State.Failed && failReason == null) SetState(State.Start);
+            UpdateArt();
+        }
+
+        // ---------------------------------------------------------- the art, from the player's own game (LauncherArt)
+
+        // The best art there is now, and its making in the background when it can be made: an install's
+        // work\launcher_art (made once, the launcher's too), else the picked game folder read in place: PIC1.PNG at
+        // once, the cutscene stills and the logo in about 20 s (into the install's work\launcher_art when the port is
+        // there, else kept in memory only). A disc image or a package has none until it is built.
+        void UpdateArt()
+        {
+            if (artBusy || IsDisposed) return;
+            bool port = repo != null && Util.HasPort(repo);
+            if (port && LauncherArt.State(repo) != null)
+            {
+                if (!Util.SamePath(artDisk ?? "", repo)) LoadDiskArt();
+                return;
+            }
+            string src = pick != null && pick.Ok ? LauncherArt.GameDirOf(pick.Path) : null;
+            // an install's own game, but not while the build may be copying it in
+            if (src == null && port && state != State.Working && Util.IsDisc(Path.Combine(repo, "game\\disc"))) src = LauncherArt.GameDir(repo);
+            if (src == null) return;
+            bool fresh = !Util.SamePath(src, artFrom ?? "");
+            if (fresh && artEyes == null)
+            {
+                Bitmap pic = LauncherArt.Load(LauncherArt.Pic1In(src));
+                if (pic != null) { Keep(ref artBack, pic); side.SetArt(artBack, artLogo); }
+            }
+            bool toDisk = port;
+            if (!LauncherArt.CanMakeIn(src)) { artFrom = src; return; }
+            if (!fresh && !toDisk) return;   // made in memory already; no port folder to keep it in yet
+            artFrom = src;
+            artBusy = true;
+            string root = toDisk ? repo : null;
+            Thread t = new Thread(delegate()
+            {
+                Dictionary<string, Bitmap> mem = null;
+                string st = null;
+                try
+                {
+                    if (root != null) st = LauncherArt.Make(root, src, delegate(int p) { }, delegate { return artStop; });
+                    else mem = LauncherArt.StillsInMemory(src, delegate { return artStop; });
+                }
+                catch (Exception) { }
+                Post(delegate
+                {
+                    artBusy = false;
+                    if (root != null && st != null) LoadDiskArt();
+                    else if (mem != null) UseArt(Got(mem, "team"), Got(mem, "logo"), Got(mem, "eyes"), Got(mem, "beast"), Got(mem, "zeke"));
+                    if (!artStop) UpdateArt();   // the port may have come meanwhile: the art into its work\launcher_art
+                });
+            });
+            t.IsBackground = true;
+            t.Priority = ThreadPriority.BelowNormal;
+            t.Name = "setup art";
+            t.Start();
+        }
+
+        static Bitmap Got(Dictionary<string, Bitmap> d, string k) { Bitmap b; return d.TryGetValue(k, out b) ? b : null; }
+
+        void LoadDiskArt()
+        {
+            string team = LauncherArt.StillPath(repo, "team");
+            Bitmap back = LauncherArt.Load(File.Exists(team) ? team : LauncherArt.Pic1(repo));
+            UseArt(back, LauncherArt.Load(LauncherArt.LogoPath(repo)), LauncherArt.Load(LauncherArt.StillPath(repo, "eyes")),
+                   LauncherArt.Load(LauncherArt.StillPath(repo, "beast")), LauncherArt.Load(LauncherArt.StillPath(repo, "zeke")));
+            artFrom = LauncherArt.GameDir(repo);
+            artDisk = repo;
+        }
+
+        // each missing piece keeps what was there (the picture: PIC1.PNG)
+        void UseArt(Bitmap back, Bitmap logo, Bitmap eyes, Bitmap beast, Bitmap zeke)
+        {
+            if (back != null) Keep(ref artBack, back);
+            if (logo != null) Keep(ref artLogo, logo);
+            if (eyes != null) Keep(ref artEyes, eyes);
+            if (beast != null) Keep(ref artBeast, beast);
+            if (zeke != null) Keep(ref artZeke, zeke);
+            side.SetArt(artBack, artLogo);
+            Invalidate();
+        }
+
+        void Keep(ref Bitmap field, Bitmap b)
+        {
+            Bitmap old = field;
+            field = b;
+            if (old != null && old != b)
+            {
+                side.SetArt(artBack, artLogo);   // the side lets go of it first
+                old.Dispose();
+            }
         }
 
         void ChooseFolder()
@@ -2939,7 +3557,72 @@ namespace Inf2Setup
         void OnDragDrop(object sender, DragEventArgs e)
         {
             string[] f = e.Data.GetData(DataFormats.FileDrop) as string[];
-            if (f != null && f.Length > 0) SetPick(f[0]);
+            if (f == null || f.Length == 0) return;
+            if (f[0].EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && File.Exists(f[0])) { AddHd(f[0]); return; }   // the HD pack's zip
+            SetPick(f[0]);
+        }
+
+        // ---------------------------------------------------------- (GitHub #152 #166) the HD texture pack
+
+        // The line under the switch: the pack found (and where: the folder the game reads), being added, waiting for
+        // the install, or not there ("Download it", "Add its zip").
+        void HdShow()
+        {
+            if (hdPack == null) return;
+            string folder;
+            int n = HdCheck.PackFiles(repo, out folder);
+            string text, get = null, add = null;
+            if (hdBusy) text = string.Format("Adding the HD pack to {0}... {1}%", Path.Combine(repo, "hdtex"), hdPct);
+            else if (n > 0)
+            {
+                text = string.Format("HD pack installed: {0} textures in {1}", n, folder);
+                if (TextRenderer.MeasureText(text, Theme.Small).Width > hdPack.Width * 2 - S(20)) text = string.Format("HD pack installed: {0} textures", n);
+            }
+            else if (hdZip != null) text = "The HD pack (" + Path.GetFileName(hdZip) + ") is added when the install ends.";
+            else
+            {
+                get = "Download it"; add = "add its zip";
+                text = "The HD pack is a separate download (about 900 MB): " + get + ", then " + add + " (or drop it here).";
+            }
+            hdPack.Text = text;
+            hdPack.Links.Clear();
+            if (get != null) hdPack.Links.Add(text.IndexOf(get, StringComparison.Ordinal), get.Length, "get");
+            if (add != null) hdPack.Links.Add(text.IndexOf(add, StringComparison.Ordinal), add.Length, "add");
+            if (get == null && add == null) hdPack.LinkArea = new LinkArea(0, 0);
+        }
+
+        void ChooseHdZip()
+        {
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Title = "Choose the HD texture pack's zip (the one you downloaded)";
+                d.Filter = "HD texture pack (*.zip)|*.zip|All files (*.*)|*.*";
+                if (d.ShowDialog(this) == DialogResult.OK) AddHd(d.FileName);
+            }
+        }
+
+        // The pack's zip into the port's hdtex folder now, or (no port yet) when the install ends; the switch goes on.
+        void AddHd(string zip)
+        {
+            if (hdBusy) return;
+            if (state == State.Working || repo == null || !Util.HasPort(repo))
+            {
+                hdZip = zip; hdBox.Checked = true; HdShow();
+                return;
+            }
+            hdZip = null; hdBusy = true; hdPct = 0;
+            big.Enabled = again.Enabled = false;
+            HdShow();
+            HdCheck.AddZip(zip, repo,
+                p => Post(delegate { hdPct = (int)(p * 100); HdShow(); }),
+                err => Post(delegate
+                {
+                    hdBusy = false;
+                    big.Enabled = again.Enabled = true;
+                    if (err == null) hdBox.Checked = true;   // saves PS3_HDTEX=1 (CheckedChanged)
+                    HdShow();
+                    if (err != null) MessageBox.Show(this, "The HD pack was not added: " + err, Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }));
         }
 
         // A file Setup needs only now: the disc key of an encrypted image, a PSN copy's license. Its path goes to
@@ -2974,7 +3657,7 @@ namespace Inf2Setup
         string PgoLine()
         {
             if (pgoUsed || string.IsNullOrEmpty(pgoWhy)) return "";
-            return " Optimise for this PC didn't work this time (" + pgoWhy.TrimEnd('.') + "), so the game was built the normal way.";
+            return " The optimised build didn't work this time (" + pgoWhy.TrimEnd('.') + "), so the game was built the normal way.";
         }
 
         // The "Optimise for this PC" choice, kept in the game folder for the next Install or Update.
@@ -2999,6 +3682,9 @@ namespace Inf2Setup
                 FinishUpdate(false);
                 reason += " Your saves and the game you had are kept.";
             }
+            // (GitHub #169) a bug in Setup: how to report it, where the player looks
+            if (reason.IndexOf("Setup ran into a bug", StringComparison.Ordinal) >= 0 && reason.IndexOf("Copy log", StringComparison.Ordinal) < 0)
+                reason += " Press Copy log (below) and paste it into a GitHub issue.";
             failReason = reason;
             Native.KeepAwake(false);
             SetState(State.Failed);
@@ -3066,8 +3752,9 @@ namespace Inf2Setup
             {
                 SaveBackup b = null;
                 string err = null;
-                try { b = new SaveBackup(root); } catch (Exception ex) { err = ex.Message; }
-                Post(delegate { BackedUp(b, err); });
+                string[] tr = null;
+                try { b = new SaveBackup(root); } catch (Exception ex) { err = Util.Describe(ex); tr = Util.TraceLines(ex); }
+                Post(delegate { if (tr != null) foreach (string l in tr) AddLog(l); BackedUp(b, err); });
             });
         }
 
@@ -3081,6 +3768,14 @@ namespace Inf2Setup
             {
                 // a git clone gets its code from git; Setup only rebuilds it
                 AddLog("a git clone: the newest code comes with git pull");
+                FindThenCheck();
+                return;
+            }
+            if (Headless.ByLauncher())
+            {
+                // started by RecompLauncher (its Skip Easy Setup, or Repair / update in the launcher window): RecompLauncher
+                // installs and updates this folder from the releases itself, so Setup downloads nothing and only builds
+                AddLog("started by RecompLauncher, which keeps this folder up to date: Setup only builds the game");
                 FindThenCheck();
                 return;
             }
@@ -3163,9 +3858,11 @@ namespace Inf2Setup
                 int before = Checker.Unblocked;
                 List<Row> rows = Checker.Run(root, d1, r1, k1, p1, out err);
                 int unblocked = Checker.Unblocked - before;
+                string[] tr = err != null ? Checker.Trace : null;
                 Post(delegate
                 {
                     if (unblocked > 0) AddLog("Windows had marked " + unblocked + " of the port's files as downloaded from the internet: unblocked them");
+                    if (tr != null) foreach (string l in tr) AddLog(l);
                     Checked(rows, err);
                 });
             });
@@ -3186,7 +3883,7 @@ namespace Inf2Setup
             {
                 if (r.Ok != false) continue;
                 string n = r.Name;
-                if (n == "64-bit Windows" || n == "CPU with AVX2" || n == "Vulkan graphics driver") { Fail("This PC can't run the game: " + r.Detail + "."); return; }
+                if (n == "64-bit Windows" || n == "Processor" || n == "Vulkan graphics driver") { Fail("This PC can't run the game: " + r.Detail + "."); return; }
                 if (n == "Disc key" || n == "License (.rap)")
                 {
                     if (AskKey(n == "Disc key" ? "disc-key" : "rap")) { FindThenCheck(); return; }
@@ -3228,7 +3925,7 @@ namespace Inf2Setup
             }
             else Util.RefreshPath();
             // pressing Install accepts Microsoft's license (the line under the button says so)
-            bool pgo = pgoBox.Checked;
+            bool pgo = true;   // (2026-12-07) always: -Pgo now only names the shipped profile's build (no training run)
             RememberPgo(pgo);
             string cmd = Util.PowerShellFile(script, false) + " -Source " + Util.Arg(disc) + (rpcs3 != null ? " -Rpcs3 " + Util.Arg(rpcs3) : "") +
                          (discKey != null ? " -DiscKey " + Util.Arg(discKey) : "") + (rap != null ? " -Rap " + Util.Arg(rap) : "") +
@@ -3253,14 +3950,14 @@ namespace Inf2Setup
             AddLog("> setup_build.ps1" + (opt.OnlyCache ? " (PORT_ONLY_CACHE=1, Windows-only PATH)" : ""));
             Job j = new Job();
             try { j.Start(Util.PowerShellExe(), cmd, repo, env); }
-            catch (Exception ex) { CloseLogFile(); Fail("Setup could not start PowerShell: " + ex.Message); return; }
+            catch (Exception ex) { foreach (string l in Util.TraceLines(ex)) AddLog(l); CloseLogFile(); Fail("Setup could not start PowerShell: " + Util.Describe(ex)); return; }
             job = j;
         }
 
         // ---------------------------------------------------------- progress
 
         // How much of the whole build each step of setup_build.ps1 is (percent, on the test PC).
-        // (v0.6.0) step 2 = the port's tools (48 MB), step 3 = the game copied in + Sony's update and firmware (433 MB)
+        // (v0.6.0) step 2 = the port's tools (110 MB), step 3 = the game copied in + Sony's update and firmware (433 MB)
         static readonly double[] StepWeight = { 0, 1, 3, 30, 1, 0, 0, 1, 62, 1, 1 };
         // With "Optimise for this PC" (-Pgo, 12 steps): 8 = translate + the training build, 9 = the training
         // (the game plays by itself), 10 = the final compile.
@@ -3498,17 +4195,49 @@ namespace Inf2Setup
             }
         }
 
+        CheckBox PrivacyBox(string text, bool on)
+        {
+            var b = new ComicCheck();
+            b.Text = text;
+            b.Font = Theme.Body; b.ForeColor = Theme.Text; b.BackColor = Theme.Bg;
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderColor = Theme.Dim;
+            b.FlatAppearance.CheckedBackColor = Theme.Bg;
+            b.FlatAppearance.MouseOverBackColor = Theme.Bg;
+            b.FlatAppearance.MouseDownBackColor = Theme.Bg;
+            b.AutoSize = true; b.UseMnemonic = false; b.Cursor = Cursors.Hand;
+            b.Checked = on;
+            return b;
+        }
+
         void BuildEnded(int code)
         {
             Native.KeepAwake(false);
+            // (GitHub #40) built, but the game is gone (setup_build.ps1 checks at its end too: "antivirus: ..."): never
+            // "Ready to play" without it. An update gets the game it had back (Fail -> FinishUpdate(false)).
+            if ((code == 0 && sawDone) || (failReason != null && failReason.StartsWith("antivirus:", StringComparison.Ordinal)))
+            {
+                List<string> gone = Util.MissingGameFiles(repo);
+                if (gone.Count > 0)
+                {
+                    AddLog("game files missing after the build: " + string.Join(", ", gone.ToArray()));
+                    Fail(Util.MissingGameHelp(repo, gone, false));
+                    if (!opt.ExitWhenDone) MessageBox.Show(this, Util.MissingGameHelp(repo, gone, true), Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
             if (code == 0 && sawDone)
             {
                 bar.Value = 1;
                 ExitCode = 0;
                 FinishUpdate(true);
+                HdCheck.Save(repo, hdBox.Checked);   // (hdtex) after the player's settings.ini is back
+                HdCheck.IniSet(repo, "PS3_DISCORD", dcBox.Checked);        // (privacy) the two choices, the same way
+                HdCheck.IniSet(repo, "PS3_UPDATE_CHECK", upBox.Checked);
                 SetState(State.Done);
-                if (opt.Update) line.Text = "Updated" + (string.IsNullOrEmpty(opt.To) ? "" : " to " + opt.To) + (pgoUsed ? ", optimised for this PC" : "") +
+                if (opt.Update) line.Text = "Updated" + (string.IsNullOrEmpty(opt.To) ? "" : " to " + opt.To) + (pgoUsed ? ", optimised" : "") +
                                             ". Your saves, settings, mods and controls are kept." + PgoLine();
+                if (hdZip != null) { AddHd(hdZip); return; }   // (GitHub #166) the pack's zip given before the port was here
                 if (opt.ExitWhenDone) CloseSoon();
                 return;
             }
@@ -3591,6 +4320,15 @@ namespace Inf2Setup
             if (repo == null) return;
             string ps1 = Path.Combine(repo, "tools\\play.ps1");
             if (!File.Exists(ps1)) { MessageBox.Show(this, "tools\\play.ps1 is missing in " + repo + ".", Title); return; }
+            List<string> gone = Util.MissingGameFiles(repo);   // (GitHub #40) removed since "Ready to play"
+            if (gone.Count > 0)
+            {
+                MessageBox.Show(this, Util.MissingGameHelp(repo, gone, true), Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                SetState(State.Failed);
+                line.Text = Util.MissingGameHelp(repo, gone, false);
+                line.ForeColor = Theme.Bad;
+                return;
+            }
             try
             {
                 // the console starts minimized through the start info (as -WindowStyle Minimized did)
@@ -3631,8 +4369,16 @@ namespace Inf2Setup
                     return;
                 }
             }
+            if (hdBusy && !forceClose && e.CloseReason == CloseReason.UserClosing &&
+                MessageBox.Show(this, "Setup is still adding the HD pack.\n\nStop it and close Setup? (Adding it again later goes on where it stopped.)", Title,
+                                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            {
+                e.Cancel = true;
+                return;
+            }
             if (job != null && !job.Exited) job.Kill();
-            FinishUpdate(false);       // stopped half-way: the old game and the saves back
+            artStop = true;
+            FinishUpdate(false);      // stopped half-way: the old game and the saves back
             Native.KeepAwake(false);
             CloseLogFile();
             base.OnFormClosing(e);

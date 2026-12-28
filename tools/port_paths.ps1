@@ -88,8 +88,9 @@ function Get-DlcFiles([string]$Dir) {
     Get-ChildItem -LiteralPath $Dir -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.edat$' }
 }
 
-# The license kind in an unlock file's header: 3 = free (works as it is), 1 or 2 = bound to a license (.rap) the
-# port can't use yet, 0 = not such a file.
+# The license kind in an unlock file's header: 3 = free, 1 or 2 = bound to a license (.rap), 0 = not such a file
+# (a decrypted one). (GitHub #183) The kind doesn't matter to the game: it unlocks a DLC when its file is there and
+# opens (cellFsStat + sceNpDrmIsAvailable + cellFsOpen, 0x4617A4) and never reads it, so all three kinds unlock.
 function Get-DlcLicense([string]$File) {
     $h = New-Object byte[] 12; $n = 0
     try { $s = [IO.File]::OpenRead($File); try { $n = $s.Read($h, 0, 12) } finally { $s.Close() } } catch { return 0 }
@@ -146,4 +147,54 @@ function New-DlcDropFolder([string]$Root) {
 function Get-DlcTitleDirs([string]$Game) {
     Get-ChildItem -LiteralPath (Join-Path $Game "dev_hdd0\game") -Directory -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -notlike "*_INSTALL" -and (Test-Path -LiteralPath (Join-Path $_.FullName "USRDIR\EBOOT.BIN")) }
+}
+
+# A copy a mod tool has unpacked (the inFAMOUS 2 Ability Manager's "Unlocker"): the big archives, infamous1/2 and
+# patch1/3/4 .psarc_s, are moved away and their files lie loose under USRDIR. The game plays from those files, so a
+# missing archive is no fault there. (all_shaders.xpps comes out of infamous1.psarc_s; no other copy has it loose.)
+function Test-UnpackedCopy([string]$Game) {
+    $dirs = @((Join-Path $Game "disc\PS3_GAME")) +
+            @(Get-ChildItem -LiteralPath (Join-Path $Game "dev_hdd0\game") -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    foreach ($d in $dirs) { if (Test-Path -LiteralPath (Join-Path $d "USRDIR\all_shaders.xpps") -PathType Leaf) { return $true } }
+    $false
+}
+
+# (GitHub #183) The skins' models are in the game's archives, not in the DLC: Kessler and the gold amp in
+# install1, Kevin Butler, Reaper and the Samurai sword / Caveman club / Sly cane amps in the update's patch1.psarc_s.
+# With the unlock file there but patch1 missing (or not a PSARC: still encrypted, cut short) the skin row offers
+# the skin and Cole loads without a model: invisible, and the checkpoint reload after the pick goes wrong. The
+# update's archives in a title folder that are missing or not a PSARC (the first 4 bytes). Wrap in @().
+function Get-BadUpdateArchives([string]$TitleDir) {
+    foreach ($n in "patch1", "patch3", "patch4") {
+        $p = Join-Path $TitleDir "USRDIR\patch\psarc\$n.psarc_s"
+        $h = New-Object byte[] 4; $k = 0
+        try { $s = [IO.File]::OpenRead($p); try { $k = $s.Read($h, 0, 4) } finally { $s.Close() } } catch {}
+        if ($k -lt 4 -or $h[0] -ne 0x50 -or $h[1] -ne 0x53 -or $h[2] -ne 0x41 -or $h[3] -ne 0x52) { "$n.psarc_s" }
+    }
+}
+
+# --- the built game is there (GitHub #40) ----------------------------------------------------------
+# Setup said "ready to play" but work\port\build\Infamous2Recomp.exe was gone: antivirus deletes or quarantines a
+# program it has never seen, often a few seconds after it is written. Setup checks at its very end (twice, a few
+# seconds apart) and play.ps1 at each start, and both say the same thing in plain words.
+# What is missing or empty in <Build>: the game program and its game module (Infamous2Game.dll, or the _v2 one a
+# processor without AVX2 gets). Wrap in @().
+function Get-MissingGameFiles([string]$Build) {
+    $bad = @()
+    $exe = Get-Item -LiteralPath (Join-Path $Build "Infamous2Recomp.exe") -Force -ErrorAction SilentlyContinue
+    if (-not $exe -or $exe.Length -eq 0) { $bad += "Infamous2Recomp.exe (the game program)" }
+    $mods = @(Get-ChildItem -LiteralPath $Build -File -Force -ErrorAction SilentlyContinue |
+              Where-Object { ($_.Name -eq "Infamous2Game.dll" -or $_.Name -eq "Infamous2Game_v2.dll") -and $_.Length -gt 0 })
+    if (-not $mods.Count) { $bad += "Infamous2Game.dll (the game itself)" }
+    $bad
+}
+# The plain words for it: what is missing, why (antivirus, most likely), what to do.
+function Get-MissingGameHelp([string]$Root, [string[]]$Missing) {
+    "The game is not there: work\port\build\$($Missing -join ' and ') $(if ($Missing.Count -gt 1) { 'are' } else { 'is' }) missing in $Root.`n" +
+    "Most likely your antivirus removed it right after Setup made it: a program built on your own PC is new to it.`n" +
+    "To fix it:`n" +
+    "  1. Open Windows Security > Virus & threat protection > Manage settings > Exclusions > Add or remove exclusions > Add an exclusion > Folder, and choose the port's folder: $Root`n" +
+    "  2. If it was quarantined: Windows Security > Virus & threat protection > Protection history, pick the item and choose Restore (or Allow on device).`n" +
+    "  3. Run Setup again (Setup.exe, Install inFAMOUS 2.cmd or Setup.cmd in that folder) and press Install (or Update): it builds the game again.`n" +
+    "Another antivirus (Avast, AVG, Norton, Bitdefender...) has the same kind of exclusion list and quarantine in its own settings."
 }

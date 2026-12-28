@@ -18,12 +18,17 @@ clang + lld only), side by side in PORT_BUILD (default work/port/build). PORT_PG
 module (the player-side "Optimise for this PC"); PORT_ENGINE_PGO to the engine (ours, at release).
 PORT_ENGINE_BUILD: where the engine is built (default work/port/build) when PORT_BUILD is another
 folder (a PGO training build): its exe and DLLs are copied next to the module.
+PORT_MODULE_ISA=auto|v3|v2 (cpu-compat, 2026-11-30): the module's instruction set. auto (default) = what this
+PC's processor runs, asked of the engine beside it: v3 (AVX2/FMA3, Infamous2Game.dll) on almost every PC,
+v2 (SSE4.2, no AVX: Infamous2Game_v2.dll) on one without AVX2. The engine picks the file by cpuid
+(engine/include/ps3emu/ps3_cpu.h).
 
 Host: on Windows clang-cl + lld-link in the Visual Studio / portable MSVC environment.
 On Linux (step_compile_linux) clang/clang++ + lld with the same flags in GNU spelling
 (PORT_LIFT_OPT / PORT_SPU_ARCH then take GNU flags), the same PORT_PGO / PORT_LIFT_LTO;
-no vsenv, no resource compiler, no SDL2.dll. Linux-only inputs: PORT_SDL2_DIR (an SDL2
-CMake config folder; unset = the system's), PORT_GLSLANG_DIR (glslang's
+no vsenv, no resource compiler, no SDL3.dll. Linux-only inputs: PORT_SDL3_DIR (an SDL3
+CMake config folder, its lib/cmake/SDL3; unset = the system's), PORT_SDL3_RUNTIME (the libSDL3.so.0
+copied beside the engine; the one tools/setup.sh built or found), PORT_GLSLANG_DIR (glslang's
 lib/cmake/glslang; unset = deps/glslang-install-linux when present, else the system's).
 """
 import argparse
@@ -35,6 +40,15 @@ import struct
 import subprocess
 import sys
 import time
+
+# (GitHub #123) A Windows console (or Setup's pipe) is often cp1252: a tool's log line with a character outside it
+# (a U+FFFD from a decode, a non-English path) made print() raise UnicodeEncodeError and hid the real build error.
+# Unprintable characters become "?" instead.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The engine (engine/, our ps3recomp fork; "the toolkit" in older notes) and the port base (base/, Erik
@@ -178,13 +192,14 @@ def rpcs3_firmware(rpcs3):
 # Output only: nothing about the build changes (the tools' own output goes to work/logs as before).
 STEP_TEXT = {   # step: (plain words, seconds on the test PC)
     "inputs": ("Checking the game's files", 1), "port": ("Preparing the port's files", 3),
-    "firmware": ("Translating the PS3 system modules", 25), "ppu": ("Translating the game's code", 260),
+    "firmware": ("Translating the PS3 system modules", 25), "ppu": ("Translating the game's code", 30),
     "spu": ("Translating the game's helper programs", 5), "jobs": ("Translating the game's job programs", 35),
     "compile": ("Compiling the game for your PC", 150), "engine": ("Compiling the engine", 60),
     "module": ("Compiling the game for your PC", 150),
 }
 _CUR = {"step": "", "t0": 0.0}
-_RE_FUNCS = re.compile(rb"lifted (\d+)/(\d+) functions")
+_RE_FUNCS = re.compile(rb"lifted (\d+)/(\d+) functions(?: \((\d+)% of the code\))?")
+_RE_WROTE = re.compile(rb"  wrote [^\r\n]*, (\d+)/(\d+) files")
 _RE_KN = re.compile(rb"^\s*\[(\d+)/(\d+)\]", re.M)
 
 
@@ -218,19 +233,24 @@ def heartbeat(log_path, start):
         for m in _RE_FUNCS.finditer(tail):
             pass
         if step == "ppu":
-            # The game's code, on the test PC: the functions translated in the first half minute, then the lifter's
-            # passes over the whole program (about two minutes, no count), then its C++ files written (36 of them).
-            rec = os.path.join(PORT, "recompiled")
-            files = len([x for x in os.listdir(rec) if x.endswith(".cpp")]) if os.path.isdir(rec) else 0
+            # The game's code (ppu_lifter.py): the program read and its functions found by one process (a few seconds:
+            # a fifth of the step with 4 cores, more with many), then all functions translated by all cores (half of
+            # it; counted in functions, the share is the code's, they differ in size), joined up, and the C++ files
+            # written by all cores.
             k, n = (int(m.group(1)), max(1, int(m.group(2)))) if m else (0, 0)
-            if files:
-                frac, detail = 0.62 + 0.36 * min(1.0, files / 37.0), f"writing the translated code, file {files}"
+            w = None
+            for w in _RE_WROTE.finditer(tail):
+                pass
+            if w:
+                k, n = int(w.group(1)), max(1, int(w.group(2)))
+                frac, detail = 0.78 + 0.22 * k / n, f"{k} of {n} files of translated code written"
             elif m and k < n:
-                frac, detail = 0.12 * k / n, f"{k:,} of {n:,} functions"
+                share = int(m.group(3)) / 100.0 if m.group(3) else k / n
+                frac, detail = 0.22 + 0.52 * share, f"{k:,} of {n:,} functions"
+            elif m:
+                frac, detail = 0.76, f"all {n:,} functions translated, now joining them up"
             else:
-                frac = min(0.62, el / max(1.0, typ))
-                if m:
-                    detail = f"all {n:,} functions translated, now joining them up"
+                frac, detail = 0.22 * (1.0 - pow(2.718281828, -el / 5.0)), "finding the functions in it"
         else:
             for m in _RE_KN.finditer(tail):
                 pass
@@ -272,6 +292,10 @@ def run(step, cmd, cwd=PORT, env_defaults=None):
         # the port's own tools (relift_jobmod, lift_datamods, lift_relocmods)
         # find the toolkit through PS3RECOMP
         env = dict(os.environ, PS3RECOMP=TK)
+        # (GitHub #63) every tool in UTF-8 mode: the lifters write their C++ with open(path, "w") and the system's
+        # code page, and on a Japanese Windows (cp932) an em dash in the generated code stopped the build
+        # (UnicodeEncodeError). The tools started from here do not use -I, so their children inherit it too.
+        env["PYTHONUTF8"] = "1"
         for k, v in (env_defaults or {}).items():
             env.setdefault(k, v)
         # The game's SPU job lifts with merged chunks (spu3, 2026-11-08: exact on every
@@ -283,6 +307,23 @@ def run(step, cmd, cwd=PORT, env_defaults=None):
             # goto (toolkit spu_lifter.py --const-bi; exact by the replay; PS3_SPU_CONST_BI=0 at
             # run time = the indirect branch again). SPU_LIFT_CONST_BI=0 = the old lift.
             env.setdefault("SPU_LIFT_CONST_BI", "1")
+            # dm1 (2026-11-25): with it, the get-PC interrupt windows (`brsl rN,.+4; ai rN,rN,8; bid rN`) and the
+            # conditional forms (biz / bihz ...) as guarded gotos too (spu_lifter.py SPU_LIFT_GETPC_BI; run time
+            # PS3_SPU_GETPC_BI=0 = those sites take the indirect branch again). SPU_LIFT_GETPC_BI=0 = the old lift.
+            env.setdefault("SPU_LIFT_GETPC_BI", "1")
+            # cp1 (2026-11-29): a chunk inside a merged group enters the group function at its own address instead of
+            # running the rest of the group as single-chunk functions (spu_lifter.py SPU_LIFT_GROUP_ENTRY; run time
+            # PS3_SPU_GROUP_ENTRY=0 = the single-chunk bodies again). SPU_LIFT_GROUP_ENTRY=0 = the old lift.
+            env.setdefault("SPU_LIFT_GROUP_ENTRY", "1")
+            # jw1 (2026-12-01): job 216 (jobmod_9cb47b0cc0eb_e60c0) without the entries: it gains nothing from them (its
+            # indirect branches land on a function start) and their code cost it ~18 us a job (cp1). Its lift is then
+            # SPU_LIFT_GROUP_ENTRY=0's byte for byte. SPU_LIFT_GROUP_ENTRY_SKIP= (empty) = every image with entries.
+            env.setdefault("SPU_LIFT_GROUP_ENTRY_SKIP", "jobmod_9cb47b0cc0eb_e60c0")
+            # jw3 (2026-12-01): a job module's indirect calls (`bisl`: the job-manager API's GetBufferInfo / AllocTag /
+            # FreeTag / LoadNextJob, 9-14 a job) go straight to the API function the per-context memo holds when its keys
+            # and the resolver's run-time checks hold (spu_lifter.py SPU_LIFT_API_DIRECT, spu_helpers.h spu_bisl_ib; run
+            # time PS3_SPU_API_DIRECT=0 = spu_indirect_branch for every one). SPU_LIFT_API_DIRECT=0 = the old lift.
+            env.setdefault("SPU_LIFT_API_DIRECT", "1")
             # Native rewrites of lifted SPU functions (game-derived C in work/rewrites/spu, gitignored):
             # the lift hooks the functions natives.txt names; step_compile builds the rewrites.
             # PORT_SPU_NATIVES=0 = no hooks (and no rewrites compiled).
@@ -335,14 +376,15 @@ HELD = os.path.join(LIFT, "prev")         # this run's lift steps' previous outp
 LIFT_DIRS = {"firmware": ("lle", "lle_spu"), "ppu": ("recompiled",), "spu": ("spu",)}
 JOB_OUTPUTS = ("jobmods_register.c", "datamods_register.c", "relocmods_register.c", "jobmods_manifest.json")
 # switches that change the compile, a tool's place or this logic, not what a lift writes
-LIFT_ENV_SKIP = {"PORT_JOBS", "PORT_BUILD", "PORT_PGO", "PORT_PGO_NAMES", "PORT_LIFT_OPT", "PORT_SPU_ARCH",
+LIFT_ENV_SKIP = {"PORT_JOBS", "PORT_LIFT_JOBS", "PORT_BUILD", "PORT_PGO", "PORT_PGO_NAMES", "PORT_LIFT_OPT", "PORT_SPU_ARCH", "PORT_MODULE_ISA",
                  "PORT_ENGINE_EXE", "PORT_ENGINE_BUILD", "PORT_ENGINE_PGO",
                  "PORT_LIFT_LTO", "PORT_LIFT_REUSE", "PORT_BUILD_CACHE", "PORT_ONLY_CACHE", "PORT_RPCS3",
                  "PORT_VCVARS", "PORT_NINJA", "PORT_LLVM", "PORT_CMAKE", "PORT_PYTHON", "PORT_MSVC", "PORT_SDK",
                  "PORT_SETUP_API", "PORT_SETUP_CODELOAD",   # (Setup.exe's test stand-in for GitHub)
                  "PORT_SETUP_RELEASES", "PORT_SLIM_ASSETS", "PORT_SONY_DOWNLOADS", "PORT_SETUP_NO_ASK",
                  "PORT_SETUP_NO_RPCS3", "PORT_REAL_ROOT", "PORT_DESKTOP",   # (where things come from, not what a lift writes)
-                 "PORT_PGO_TEST", "PORT_PGO_TRAIN", "PORT_PGO_KEEP_TRAIN"}   # (setup_build.ps1 -Pgo's test switches)
+                 "PORT_PGO_TEST", "PORT_PGO_TRAIN", "PORT_PGO_KEEP_TRAIN",   # (setup_build.ps1 -Pgo's test switches)
+                 "PORT_TRAIN_PGO"}   # (setup_build.ps1 / pgo_release.ps1: the old training run, static PGO's switch)
 _lifted = set()                           # the lift steps that ran in this invocation
 
 
@@ -406,6 +448,7 @@ def fingerprint(step):
     if step == "ppu":
         for f in ("hooks.txt", "patches.txt"):
             _hash_file(h, f, os.path.join(CHEATS, f))
+        _hash_file(h, "static_pgo.py", os.path.join(ROOT, "tools", "static_pgo.py"))
     if step in ("spu", "jobs"):
         _hash_file(h, "natives", SPU_NATIVES)
         _hash_file(h, "spu_patches", SPU_PATCHES)
@@ -580,15 +623,25 @@ def step_inputs():
                 raise StepError(f"no {m}.sprx: Setup puts the PS3 firmware files into game/dev_flash (run Setup again)")
             shutil.copy2(src, dst)
             ps3tool = os.path.join(ROOT, "tools", "ps3tool.py")
-            if IS_WIN and os.path.isfile(os.path.join(ROOT, "tools", "decrypt.ps1")):
+            dps1 = os.path.join(ROOT, "tools", "decrypt.ps1")
+            # Windows' own PowerShell by its full path: a PATH without ...\WindowsPowerShell\v1.0 made the bare name
+            # "powershell" a FileNotFoundError that stopped Setup at step 8 (GitHub #144)
+            ps_exe = os.path.join(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows",
+                                  "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+            if not os.path.isfile(ps_exe):
+                ps_exe = shutil.which("powershell") or shutil.which("pwsh")
+            if IS_WIN and os.path.isfile(dps1) and ps_exe:
                 # the pluggable step: config.local.json's "decryptor", else ps3tool, else RPCS3 run hidden (tools\decrypt.ps1)
-                subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                                os.path.join(ROOT, "tools", "decrypt.ps1"), "-In", dst, "-Out", prx], timeout=300)
-            elif os.path.isfile(ps3tool):
-                # Linux: ps3tool as a program (tools/setup.sh decrypts these in its step 4 already; this is for a
-                # later build that lost work/fw)
-                subprocess.run([sys.executable, "-I", ps3tool, "decrypt", dst, prx], timeout=300)
-            elif rpcs3_exe:
+                try:
+                    subprocess.run([ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                    dps1, "-In", dst, "-Out", prx], timeout=300)
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    print(f"  {m}.sprx: decrypt.ps1 did not run ({e}): ps3tool next")
+            if not os.path.isfile(prx) and os.path.isfile(ps3tool):
+                # ps3tool as a program (Linux: tools/setup.sh decrypts these in its step 4 already; this is for a
+                # later build that lost work/fw; Windows: when PowerShell could not run decrypt.ps1)
+                subprocess.run([sys.executable, "-I", "-X", "utf8", ps3tool, "decrypt", dst, prx], timeout=300)
+            if not os.path.isfile(prx) and rpcs3_exe:
                 # RPCS3 is single-instance: one file per invocation, nothing else running
                 subprocess.run([rpcs3_exe, "--decrypt", dst], timeout=120)
                 for cand in (os.path.join(FW, m + ".prx"), os.path.join(FW, m + ".elf")):
@@ -632,11 +685,21 @@ def step_port():
             for ln in open(os.path.join(PORT_PATCHES, p), encoding="utf-8"):
                 if ln.startswith("+++ b/"):
                     patched.add(ln[6:].strip())
+    # (ft1, 2026-11-19) the patched files are made in a scratch folder (the source + every patch on it) and copied over
+    # only when the result differs from the port's copy: an unchanged patched file keeps its mtime, so its units are
+    # not compiled again on every build (before: the source was copied and patched in place, a new mtime each time)
+    stage = os.path.join(PORT, ".port_stage")
+    if os.path.isdir(stage):
+        shutil.rmtree(stage)
     for s, d in pairs:
         if not os.path.isfile(s):
             continue
         rel = os.path.relpath(d, PORT).replace("\\", "/")
-        if rel not in patched and os.path.isfile(d) and open(s, "rb").read() == open(d, "rb").read():
+        if rel in patched:
+            os.makedirs(os.path.dirname(os.path.join(stage, rel)), exist_ok=True)
+            shutil.copy(s, os.path.join(stage, rel))
+            continue
+        if os.path.isfile(d) and open(s, "rb").read() == open(d, "rb").read():
             continue   # unchanged files keep their mtime: no needless recompile
         shutil.copy(s, d)   # a changed file gets a fresh mtime: copy2 kept the source's, and a source older
                             # than the object ninja built from another version was never recompiled
@@ -649,14 +712,26 @@ def step_port():
             files = [ln[6:].strip() for ln in open(os.path.join(PORT_PATCHES, p), encoding="utf-8")
                      if ln.startswith("+++ b/")]
             try:
-                apply_patch(os.path.join(PORT_PATCHES, p), PORT, strip=1)
+                apply_patch(os.path.join(PORT_PATCHES, p), stage, strip=1)
             except PatchError as e:
                 raise StepError(f"patch {p} does not apply: {e}")
             for f in files:   # never trust a silent apply
                 src = os.path.join(PORT_SRC, f)
-                if os.path.isfile(src) and open(src, "rb").read() == open(os.path.join(PORT, f), "rb").read():
+                if os.path.isfile(src) and open(src, "rb").read() == open(os.path.join(stage, f), "rb").read():
                     raise StepError(f"patch {p} reported success but {f} is unchanged")
             print(f"  applied {p}")
+    kept = 0
+    for rel in sorted(patched):
+        a, d = os.path.join(stage, rel), os.path.join(PORT, rel)
+        if not os.path.isfile(a):
+            continue
+        if os.path.isfile(d) and open(a, "rb").read() == open(d, "rb").read():
+            kept += 1
+            continue
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        shutil.copy(a, d)
+    shutil.rmtree(stage, ignore_errors=True)
+    print(f"  patched files: {kept} unchanged (kept their times), {len(patched) - kept} written")
     # The exe's icon: tools/make_icon.ps1 makes work/icon/app.ico from the player's own
     # PS3_GAME/ICON0.PNG; the port's CMakeLists compiles app.rc when it exists.
     ico = os.path.join(WORK, "icon", "app.ico")
@@ -672,6 +747,35 @@ def step_port():
 # Linux: the rewrites are written against the MSVC CRT (_aligned_malloc, ...); the toolkit's
 # msvc_compat.h supplies those names off Windows (the SPU TUs have runtime/platform on their path).
 LINUX_REWRITE_PRELUDE = '#include "msvc_compat.h"   /* off Windows: the MSVC CRT names a rewrite uses */\n'
+
+
+# The Deck's natives (PR #119, 2026-11-23): written and checked on Linux (pthread TLS, the engine's settings
+# and data reached by name), not yet built or measured on Windows. Left out of a Windows module: their
+# natives.txt hooks find no rewrite and run the lifted job, as before. PORT_SPU_NATIVES_ALL=1 builds them too.
+# (physics-rewrite, 2026-11-27) job218_native.c and job218_clip_native.c build on Windows too: plain C11 (+ AVX2),
+# no DMA or engine imports; job 218 is ~7.5 ms/frame of pool time at m08 and the lifted 0x18EC0 decoder tree was
+# its top cost on Windows (work/maps/physics-rewrite.md). job220_native.c (the ray / segment queries' BSP traversal)
+# too (off by default: exact on Windows but no faster, see the file).
+# (spu-cost, 2026-12-09) nx_job201 (the depth sort), nx_job211 (water: normal map + FFT passes, ~870 us a job lifted,
+# 6-7% of the job pool on a 4-core CPU at m08 L2) and nx_job212 (the 30 KB start-up clear of jobs 212 / 210) build on
+# Windows too: plain C, no engine imports; 201 has no pthread keys there, 211 makes its own one-truncation fma in the
+# x86-64-v2 module (no FMA3). Each keeps its switch (PS3_NATIVE_J201 / J211 / J212: 0 off, 2 the check run).
+# job210_native.c, nx_job208 and nx_job209 stay out: engine/libs/spurs/native_jobs runs those whole jobs natively.
+LINUX_ONLY_REWRITES = {
+    "job210_native.c",
+    "nx_job208_native.c", "nx_job209_native.c",
+    "job204_native.c",       # PR #119's job 204 (engine DMA / atomic calls a Windows module cannot import yet)
+}
+# Windows' own copies while the Linux versions above are out: job204_native_win.c = job 204 as in v0.6.3.
+WINDOWS_ONLY_REWRITES = {"job204_native_win.c"}
+# (GitHub #165, 2026-12-08) job204_native_win.c is also the one with the PC renderer's native draw lists
+# (PS3_PC_RENDER bit 4, M2: its own jobs and the lifted ones' streams as lists for the native executor), which
+# PR #119's job204_native.c never got. A Linux module with the Deck's job 204 hands the executor ~100 draws a
+# frame instead of ~9,000-12,000, so every draw takes the whole engine path on the two RSX threads and Detail
+# distance above 100% runs them out (R5 3600: 60 -> 40-45 fps, those two threads near 75%). Linux builds the
+# Windows file too now (built and link-checked on Linux: every symbol it imports is one the Linux module's
+# other natives import); PORT_J204_DECK=1 builds the Deck's job 204 instead, as before.
+J204_DECK = "job204_native.c"
 
 
 def rewrite_wrapper(path, linux=None):
@@ -697,6 +801,12 @@ def spu_rewrites():
                     hooked = True
                     break
     cs = sorted(f for f in os.listdir(src) if f.endswith(".c")) if os.path.isdir(src) else []
+    if IS_WIN and not os.environ.get("PORT_SPU_NATIVES_ALL"):
+        cs = [f for f in cs if f not in LINUX_ONLY_REWRITES]   # their hooks fall back to the lifted job
+    elif os.environ.get("PORT_J204_DECK") == "1":
+        cs = [f for f in cs if f not in WINDOWS_ONLY_REWRITES]
+    else:                                                      # (#165) one job 204 native: the one with lists
+        cs = [f for f in cs if f != J204_DECK]
     if not hooked or os.environ.get("PORT_SPU_NATIVES", "1") == "0":
         cs = []
     want = {"zz_native_" + os.path.splitext(f)[0]: f for f in cs}
@@ -776,7 +886,12 @@ def engine_build_dir():
     return os.environ.get("PORT_ENGINE_BUILD") or os.path.join(PORT, "build")
 
 
-ENGINE_FILES = ("Infamous2Recomp.exe", "Infamous2Recomp.pdb", "SDL2.dll") if IS_WIN else ("Infamous2Recomp",)
+# (Linux: libSDL3.so.0 = the SDL3 setup built or found, PORT_SDL3_RUNTIME, beside the engine: its RUNPATH is $ORIGIN)
+# (nvngx_dlss.dll: NVIDIA's DLSS, copied beside the engine by step_engine when deps/dlss has it; the copy loop skips it when absent)
+# (amd_fidelityfx_*_vk.dll: AMD's FSR 3.1 / 4 upscaler, copied by step_engine when deps/fidelityfx-sdk-2.4.0 has them)
+ENGINE_FILES = ("Infamous2Recomp.exe", "Infamous2Recomp.pdb", "SDL3.dll", "nvngx_dlss.dll", "nvngx_dlss_LICENSE.txt",
+                "amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_LICENSE.md") if IS_WIN else ("Infamous2Recomp", "libSDL3.so.0")
+SDL3_VER = "3.4.22"   # deps/SDL3-<ver> (Windows: the VC developer kit; tools/fetch_deps.ps1), tools/setup.sh's SDL3
 
 
 def step_compile():
@@ -786,11 +901,11 @@ def step_compile():
 
 def step_module():
     """The game module (tools/build_module.py) into PORT_BUILD, next to the engine."""
-    if not IS_WIN:
-        spu_rewrites()
-    else:
-        spu_rewrites()
-        lift_restore_times()   # (PORT_LIFT_REUSE) after spu_rewrites: its spu/zz_native_* files count too
+    spu_rewrites()
+    # (PORT_LIFT_REUSE) after spu_rewrites: its spu/zz_native_* files count too. (ft1, 2026-11-19) on Linux too: without
+    # it every lifted file compiled with its new time, and main() gave the old times back AFTER the compile, so the next
+    # build found every dependency stamp changed and compiled the whole module a second time.
+    lift_restore_times()
     build = module_build_dir()
     os.makedirs(build, exist_ok=True)
     # the engine beside it: a prebuilt one (PORT_ENGINE_EXE) or the one step_engine built elsewhere
@@ -799,14 +914,36 @@ def step_module():
         for n in ENGINE_FILES:
             f = os.path.join(src, n)
             if os.path.isfile(f):
-                try:
-                    shutil.copy2(f, build)
-                except PermissionError:   # a running exe in that folder holds it open
-                    d = os.path.join(build, n)
-                    if not (os.path.exists(d) and os.path.getsize(d) == os.path.getsize(f)):
-                        raise
+                d = os.path.join(build, n)
+                for tries in range(21):
+                    try:
+                        shutil.copy2(f, build)
+                        break
+                    except PermissionError:   # a running exe in that folder, or a virus scanner, holds it open
+                        if os.path.exists(d) and os.path.getsize(d) == os.path.getsize(f):
+                            break
+                        if tries == 20:   # (GitHub #156) 10 s: not a scanner's quick look
+                            raise StepError(f"{d} is in use by another program, so the new one cannot replace it. Is the "
+                                            "game still open (Infamous2Recomp.exe in Task Manager)? Close it, then try again.")
+                        time.sleep(0.5)
+        # (update-clean, 2026-12-07) a prebuilt engine (Setup: the release's) is the whole set: an engine file an earlier
+        # release put here that this engine has not (SDL2.dll from before SDL3, an upscaler's DLL a later engine drops)
+        # goes, so the folder is what a fresh install has. (Kept inside this NOT_LIFT function: a name at the top of
+        # this file would change every lift's fingerprint.)
+        if os.environ.get("PORT_ENGINE_EXE"):
+            gone = []
+            for n in ENGINE_FILES + (("SDL2.dll",) if IS_WIN else ("libSDL2-2.0.so.0",)):
+                d = os.path.join(build, n)
+                if not os.path.isfile(os.path.join(src, n)) and os.path.isfile(d) and not os.path.islink(d):
+                    try:
+                        os.remove(d)
+                        gone.append(n)
+                    except OSError as e:
+                        print(f"  note: could not delete {d} ({e})", flush=True)
+            if gone:
+                print("  engine files of an earlier version deleted beside the game (this engine has none): " + ", ".join(gone), flush=True)
     pgo = os.environ.get("PORT_PGO", "")
-    cmd = [sys.executable, "-I", os.path.join(ROOT, "tools", "build_module.py"), "--port", PORT, "--engine", TK,
+    cmd = [sys.executable, "-I", "-X", "utf8", os.path.join(ROOT, "tools", "build_module.py"), "--port", PORT, "--engine", TK,
            "--out", os.path.join(build, "module-obj"), "--dll-dir", build,
            "--jobs", os.environ.get("PORT_JOBS", "8")]
     if pgo:
@@ -828,7 +965,13 @@ def step_module():
     if p.returncode != 0:
         raise StepError(f"build_module.py exited {p.returncode} (see {logf})")
     if pgo.startswith("use:"):
-        pgo_mismatch_summary(os.path.join(build, "module-obj", "compile.log"), 0)
+        # (2026-12-14) build_module.py puts the v2 module's objects in module-obj-v2: this read module-obj alone, which a
+        # PC without AVX2 never has, so the good compile "failed" here and Setup built the game again without the profile
+        # (#15's i7-3770). The summary is only information: it never fails a build.
+        logs = [os.path.join(build, d, "compile.log") for d in ("module-obj", "module-obj-v2")]
+        logs = [f for f in logs if os.path.exists(f)]
+        if logs:
+            pgo_mismatch_summary(max(logs, key=os.path.getmtime), 0)
 
 
 def step_engine():
@@ -913,7 +1056,7 @@ def step_engine():
         link_rel += " /opt:lldltojobs=%s /lldltocache:%s /lldltocachepolicy:cache_size_bytes=8g" % (jobs, cache)
     # The C/C++ runtime inside the exe (/MT), so a PC without the Visual C++ 2015-2022 runtime starts the game
     # (MSVCP140.dll, VCRUNTIME140.dll and VCRUNTIME140_1.dll were needed and are not part of Windows). One runtime
-    # in the process either way: the game module links none (/NODEFAULTLIB, it calls the engine's) and SDL2.dll
+    # in the process either way: the game module links none (/NODEFAULTLIB, it calls the engine's) and SDL3.dll
     # has none. glslang must be built the same way (tools/build_deps.py -> deps/glslang-install-mt); a checkout
     # that only has the older /MD glslang keeps the DLL runtime, and says so (tools/make_slim_assets.py refuses
     # such an engine for a release).
@@ -931,8 +1074,7 @@ def step_engine():
                  # M4: the Vulkan backend (shared draw engine) instead of D3D12
                  "-DPS3RECOMP_RSX_VULKAN=ON",
                  "-DPS3RECOMP_VULKAN_INCLUDE_DIR=" + os.path.join(DEPS, "Vulkan-Headers", "include"),
-                 "-DPS3RECOMP_SDL2_INCLUDE_PARENT=" + os.path.join(DEPS, "sdl2-inc"),
-                 "-DSDL2_DIR=" + os.path.join(DEPS, "SDL2-2.30.10", "cmake"),
+                 "-DSDL3_DIR=" + os.path.join(DEPS, "SDL3-" + SDL3_VER, "cmake"),
                  "-Dglslang_DIR=" + gl_dir,
                  # The lifted PPU + firmware TUs: -O2 and AVX2 (FMA3). At the old
                  # -O1/baseline every AltiVec vmaddfp lane was a software fmaf()
@@ -965,13 +1107,38 @@ def step_engine():
             raise StepError(f"{cmd[1]} exited {p.returncode} (python -I tools/build_errors.py work/logs/compile.log)")
         if pgo.startswith("use:") and cmd[1] == "--build":
             pgo_mismatch_summary(logf, log0)
-    sdl = os.path.join(DEPS, "SDL2-2.30.10", "lib", "x64", "SDL2.dll")   # runtime DLL
-    dst = os.path.join(build, "SDL2.dll")
+    sdl = os.path.join(DEPS, "SDL3-" + SDL3_VER, "lib", "x64", "SDL3.dll")   # runtime DLL
+    dst = os.path.join(build, "SDL3.dll")
     try:
         shutil.copy2(sdl, build)
     except PermissionError:   # a running build (e.g. a check exe in this dir) holds it open
         if not (os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(sdl)):
             raise
+    # (2026-11-30) DLSS: NGX loads nvngx_dlss.dll from the exe's folder; without it NGX says DLSS is "not available"
+    # even on an RTX card (the menu then fell back to FSR 1). Only when the SDK is in deps/dlss (it is not in the repo).
+    # (2026-11-30) AMD FSR 3.1 / 4: the FSR API's signed loader + upscaler DLLs (vk_ffxup.cpp loads them at run time)
+    ffx = os.path.join(DEPS, "fidelityfx-sdk-2.4.0", "Kits", "FidelityFX", "signedbin")
+    for runtime in (os.path.join(DEPS, "dlss", "lib", "win", "nvngx_dlss.dll"),
+                    os.path.join(ffx, "amd_fidelityfx_loader_vk.dll"), os.path.join(ffx, "amd_fidelityfx_upscaler_vk.dll")):
+        if not os.path.isfile(runtime):
+            continue
+        dst = os.path.join(build, os.path.basename(runtime))
+        if not (os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(runtime)
+                and os.path.getmtime(dst) >= os.path.getmtime(runtime)):
+            try:
+                shutil.copy2(runtime, build)
+            except PermissionError:   # a running game holds it open
+                if not os.path.exists(dst):
+                    raise
+    # their licenses beside them (NVIDIA's DLSS SDK license 2c, AMD's FidelityFX license: the notice goes with the files)
+    for lic, name, dll in ((os.path.join(DEPS, "dlss", "LICENSE.txt"), "nvngx_dlss_LICENSE.txt", "nvngx_dlss.dll"),
+                           (os.path.join(DEPS, "fidelityfx-sdk-2.4.0", "docs", "license.md"), "amd_fidelityfx_LICENSE.md",
+                            "amd_fidelityfx_upscaler_vk.dll")):
+        if os.path.isfile(lic) and os.path.isfile(os.path.join(build, dll)):
+            try:
+                shutil.copyfile(lic, os.path.join(build, name))
+            except OSError:
+                pass
     print("  engine built:", os.path.join(build, "Infamous2Recomp.exe"))
 
 
@@ -1005,7 +1172,19 @@ def linux_compile_flags(build, jobs, pgo="", lto="0", profdata=None, lift_opt=No
     lift_opt = lift_opt or os.environ.get("PORT_LIFT_OPT", LINUX_LIFT_OPT)
     spu_arch = spu_arch or os.environ.get("PORT_SPU_ARCH", LINUX_SPU_ARCH)
     c_rel, cxx_rel = "-O2 -DNDEBUG -g", "-O2 -DNDEBUG"   # = /O2 /Ob2 /DNDEBUG /Z7, /O2 /Ob2 /DNDEBUG
+    # PORT_C_EXTRA: flags added to the engine/runtime C and C++ (not the lifted code: PORT_LIFT_OPT /
+    # PORT_SPU_ARCH), e.g. "-march=znver2 -ffp-contract=off" for a build that only runs on one CPU.
+    extra = os.environ.get("PORT_C_EXTRA", "").strip()
+    if extra:
+        c_rel += " " + extra; cxx_rel += " " + extra
+        print(f"  engine flags + {extra}")
     link_rel = "-fuse-ld=lld"   # the symbol table stays in the ELF (= /DEBUG's public symbols)
+    # (GitHub #179) the libraries the program links are not checked for symbols the sysroot's older glibc lacks: when
+    # SDL3 cannot be built here, tools/setup.sh links this system's libSDL3.so.0, and on SteamOS / Arch (glibc 2.38+)
+    # it asks for e.g. __isoc23_strtol@GLIBC_2.38, which lld refused against the sysroot's glibc 2.35 ("undefined
+    # reference ... disallowed by --no-allow-shlib-undefined": the build failed). That library runs on this system's
+    # own glibc, which has them; the program itself is still checked (tools/buildenv.py elf --max-glibc).
+    link_rel += " -Wl,--allow-shlib-undefined"
     if pgo:
         names = os.environ.get("PORT_PGO_NAMES") or (pgo_profile_names(pgo[4:], profdata) if pgo.startswith("use:") else "base")
         if names not in ("base", "path"):
@@ -1044,11 +1223,14 @@ def linux_configure_cmd(build, tools, flags, port=None, tk=None, python=None):
            "-DCMAKE_BUILD_TYPE=Release", "-DPS3RECOMP_DIR=" + (tk or TK), "-DPython3_EXECUTABLE=" + (python or PY),
            "-DPS3RECOMP_RSX_VULKAN=ON",
            "-DPS3RECOMP_VULKAN_INCLUDE_DIR=" + os.path.join(DEPS, "Vulkan-Headers", "include")]
-    if os.environ.get("PORT_SDL2_DIR"):
-        cmd.append("-DSDL2_DIR=" + os.environ["PORT_SDL2_DIR"])
+    if os.environ.get("PORT_SDL3_DIR"):
+        cmd.append("-DSDL3_DIR=" + os.environ["PORT_SDL3_DIR"])
     gl = os.environ.get("PORT_GLSLANG_DIR") or os.path.join(DEPS, "glslang-install-linux", "lib", "cmake", "glslang")
     if os.path.isdir(gl):
         cmd.append("-Dglslang_DIR=" + gl)
+    # the libraries the engine links (SDL3: tools/setup.sh puts the one it built or found beside the program) are looked
+    # for in the program's own folder first, so the folder can be moved
+    cmd.append("-DCMAKE_BUILD_RPATH=$ORIGIN")
     return cmd + ["-DPORT_LIFT_OPT=" + lift_opt, "-DPORT_SPU_ARCH=" + spu_arch,
                   "-DCMAKE_EXE_LINKER_FLAGS_RELEASE=" + link_rel,
                   "-DCMAKE_C_FLAGS_RELEASE=" + c_rel, "-DCMAKE_CXX_FLAGS_RELEASE=" + cxx_rel]
@@ -1059,6 +1241,10 @@ def step_engine_linux():
     tools = linux_tools()
     env = dict(os.environ, PS3RECOMP=TK)
     build = engine_build_dir()
+    # (GitHub #95) an update's changed engine files are dated now: the zip's times are older than the objects
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import engine_fresh
+    digests = engine_fresh.before_build(TK, build)
     jobs = os.environ.get("PORT_JOBS", "8")
     pgo = os.environ.get("PORT_ENGINE_PGO", "")
     flags = linux_compile_flags(build, jobs, pgo, os.environ.get("PORT_LIFT_LTO", "0"), tools["profdata"])
@@ -1083,6 +1269,12 @@ def step_engine_linux():
             raise StepError(f"{cmd[1]} exited {p.returncode} (python -I tools/build_errors.py {logf})")
         if pgo.startswith("use:") and cmd[1] == "--build":
             pgo_mismatch_summary(logf, log0)
+    engine_fresh.after_build(build, digests)   # (GitHub #95) what this good build compiled
+    sdl = os.environ.get("PORT_SDL3_RUNTIME")   # tools/setup.sh: the SDL3 it built or found (tools/buildenv.sh be_sdl3)
+    if sdl and os.path.isfile(sdl):
+        dst = os.path.join(build, "libSDL3.so.0")
+        if not (os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(sdl) and open(dst, "rb").read() == open(sdl, "rb").read()):
+            shutil.copy2(sdl, dst)
     print("  engine built:", os.path.join(build, "Infamous2Recomp"))
 
 
@@ -1195,6 +1387,17 @@ def step_ppu():
     # PS3_TOC_FOLD=0 turn the page map / the folding off in the same exe.
     if fast:
         fast.update({"PPU_ST_PMAP": "1", "PPU_MOVBE": "1", "PPU_TOC_FOLD": "1"})
+    # cg1 / hd5 (2026-11-20; toolkit tools/ppu_fastpath.py): the store page-map test in fewer instructions -- the test and
+    # its re-check as one `cmpb` each (PPU_ST_CMPB), and one test of the two end pages for a straight-line run of three or
+    # more stores off one guest register, plain stores, one re-check after the run (PPU_ST_RUNS; a run whose pages are not
+    # fast takes its careful copy with the per-store tests). Measured on the Steam Deck (branch deck-perf, PR #119's
+    # docs/STEAM_DECK_PERF.md step 6: main thread -6 % instructions, -0.4..-0.6 ms a frame on the street) and, since
+    # 2026-11-26 (lift-codegen, work/maps/lift-codegen.md), on Windows too: m08 on a 13600K, three alternating clean pairs,
+    # fps 166.3 -> 172.3 (+3.6 %), 1 % low 158.1 -> 164.7 (+4.2 %), every new run faster than every old one; state digest
+    # and shotcheck unchanged. On every platform now; PORT_ST_CG=0 = the old lift (as do PPU_ST_CMPB=0 / PPU_ST_RUNS=0 in
+    # the environment; a different lift fingerprint: a re-lift).
+    if fast and os.environ.get("PORT_ST_CG", "1") != "0":
+        fast.update({"PPU_ST_CMPB": "1", "PPU_ST_RUNS": "1"})
     # Track A, lean guest memory (2026-11-16; toolkit tools/ppu_fastpath.py + runtime/memory/vm_guard.c,
     # work/native/TRACK_A.md): a guest load is one host load (no range test, no gcm poll compare: guard
     # pages and the live gcm ref word instead), no trampoline drain after calls (the runtime drains on
@@ -1210,6 +1413,21 @@ def step_ppu():
                 # e.g. the Linux test server, keeps it to a few)
                 "--jobs", os.environ.get("PORT_LIFT_JOBS") or str(os.cpu_count() or 8),
                 "--output", "recompiled/"], env_defaults=fast)
+    # Static PGO (2026-12-07, tools/static_pgo.py, work/maps/static-pgo/DESIGN.md): the PS3 compiler's branch hints
+    # (the bc `at` bits) as __builtin_expect on the lifted gotos, and recompiled/static_pgo.json, whose compile flags
+    # tools/build_module.py adds (loop-hot call sites inlined with the -O3 budget). Read from the EBOOT, no run;
+    # OPT-IN (PORT_STATIC_PGO=1): measured equal to no PGO (DESIGN.md), and players now get the release's trained
+    # module profile (tools/module_profile.py), which needs the plain lift it was trained on. It never stops a
+    # build: when it fails, the lift stays plain.
+    if os.environ.get("PORT_STATIC_PGO", "0") == "1":
+        try:
+            run("ppu", [PY, "-I", os.path.join(ROOT, "tools", "static_pgo.py"), "apply", "--port", PORT, "--elf", ELF])
+        except StepError as e:
+            print(f"  static PGO: not used ({e}): the lift stays plain", flush=True)
+            try:
+                os.remove(os.path.join(PORT, "recompiled", "static_pgo.json"))
+            except OSError:
+                pass
 
 
 def step_spu():

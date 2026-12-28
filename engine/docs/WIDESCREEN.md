@@ -15,19 +15,20 @@ in the session's scratchpad `wide/`), with what it is, why it changes and what r
 
 | Variable | Values | Read |
 |---|---|---|
-| `PS3RECOMP_ASPECT` | `16:9` (default = unset: the old path exactly), `auto`, `21:9`, `32:9`, `16:10`, `<w>:<h>`, `<w>x<h>`, a ratio (`2.39`); 6:5 .. 64:9 | once, at start |
+| `PS3RECOMP_ASPECT` | `16:9` (default = unset: the old path exactly), `auto`, `21:9`, `32:9`, `16:10`, `4:3`, `<w>:<h>`, `<w>x<h>`, a ratio (`2.39`); 6:5 .. 64:9 | once, at start |
+| | `21:9`, `32:9` and `16:10` take the screen's own shape (fullscreen) or the window size's when it is within 6% (3440x1440 = 2.389, not 7:3; GitHub #182) | |
 | `PS3RECOMP_VK_WINDOW_SIZE` | `<w>x<h>`: the window's client size at start (unset: 1280x720 as before, or the picture's shape at 720 high when it is wide) | at start |
 | `PS3_ASPECT_HUD_AFTER` | the title's final composite program(s); the port sets `136d0d1989147bd8` for this game when it widens the cameras | first draw |
 
 `auto` = the shape of the screen in fullscreen (`PS3RECOMP_VK_FULLSCREEN=1`, the primary display's mode,
 EnumDisplaySettingsW), else of `PS3RECOMP_VK_WINDOW_SIZE`; a plain windowed start (1280x720) is 16:9.
 `PS3_ASPECT` (the Metal port's name) is read when `PS3RECOMP_ASPECT` is unset.
-Menu: F2 > Display > Aspect ratio (16:9 / Auto / 21:9 / 32:9 / 16:10), "on restart": the cameras and
+Menu: F2 > Display > Aspect ratio (16:9 / Auto / 21:9 / 32:9 / 16:10 / 4:3), "on restart": the cameras and
 every render target are made at start. Any shape within 0.5% of 16:9 (1366x768, 1920x1080) is 16:9.
 
 Hor+: the vertical field of view is the game's, the horizontal one follows the shape: wider at 21:9 and
-32:9, a little narrower at 16:10 (90% of 16:9's width: Vert+ there would need a code change in SetFov,
-see below, not done).
+32:9, a little narrower at 16:10 (90% of 16:9's width) and narrower still at 4:3 (75%; GitHub #164).
+Vert+ there would need a code change in SetFov, see below, not done.
 
 ## The game's half (port `patches/port/0010-aspect-hor-plus-follows-the-toolkit.patch`, game_patches.cpp)
 
@@ -42,7 +43,7 @@ the five words below; another EBOOT is left alone (and the backend then stays 16
 | `0x009AF3EC` | the camera module's width entry, a pointer to `0x009D7218` | repointed to `0x0092FFF0` | only the constructor above: a scan of every D-form access through every TOC-loaded base register, and of lis/addi pairs, finds no other reader |
 | `0x009AF3F0` | its height entry, pointer to `0x009D7214` | none (checked) | only the constructor |
 | `0x009D7218` / `0x009D7214` | the ints 1280 / 720 | none (checked) | 13 other module tables point at them; 30 more reads in 16 other functions, see below |
-| `0x0092FFF0` | unused: between the text segment (ends `0x00928168`) and the data segment (`0x00930000`), zero | `round(720 * aspect)` (1680 at 21:9, 2560 at 32:9, 1152 at 16:10) | the constructor, through the repointed entry |
+| `0x0092FFF0` | unused: between the text segment (ends `0x00928168`) and the data segment (`0x00930000`), zero | `round(720 * aspect)` (1680 at 21:9, 2560 at 32:9, 1152 at 16:10, 960 at 4:3) | the constructor, through the repointed entry |
 | `0x0047D820` | SetFov: `tany = tan(fov * 0.5)` -> cam+0x2AC, `tanx = tany * cam+0x2A4` -> cam+0x2A8 | none | -- |
 
 27 functions load a float from +0x2A8 / +0x2AC of some object (not all of them the camera; among them the projection, the culling frustum, the renderer's camera copy
@@ -96,7 +97,7 @@ No SPU code, data or float path is touched, so the job-replay gate is not affect
     x's scale centred top to bottom when narrower). No stretch.
   - Bars: a frame of overlay alone (`set_hud 3`) gets black beside its 16:9 in the display image
     (`vk_wide_bars`: blits of an 8x8 black image after the frame's blit / tone pass): movies and menus
-    are pillarboxed (letterboxed at 16:10).
+    are pillarboxed (letterboxed at 16:10 and 4:3, kept in shape, not stretched).
   - Present: the frame goes into the window by its own shape, centred, the rest cleared black
     (`vk_wide_fit`, `vk_wide_window_black`, both present paths); AA / sharpening / FSR run at the
     fitted size. At 16:9 the whole window, as before.
@@ -180,3 +181,45 @@ splats reach the sides of the wide picture, no vertical edge; the splats are 1.3
 16:9 overlay stretched across, as the 3D frame is) -- organic shapes, it does not read as stretched. The HUD
 (prompt text, reticle) stays where it was; the pause menu keeps its bars. 16:9 runs none of this (`set_hud` is
 not installed there).
+
+## Two frames in one present: PS3RECOMP_WIDE_NEXTFRAME (2026-11-22, agent wide; GitHub #47 / #105)
+
+The flicker of #47 (32:9) and #105 (21:9), also seen at 16:10 on the Deck: now and then one frame of gameplay showed
+the 3D picture squeezed into the 16:9 rectangle (letterboxed at 16:10, pillarboxed when wider), the HUD in place.
+v0.6.0's hysteresis for the bars verdict did not change it, because the bars verdict never flips in those frames
+(`[widebars]` logs no change). What happens:
+- inFAMOUS 2 flips through the `cellGcmSetFlipCommand` import, so its command stream has no flip word
+  (`GCM_FLIP_STATS=1`: 0 FIFO flips, ~30 import flips a second); the frame clock presents a pending flip between
+  drains. Now and then a drain runs on past the end of a frame into the next one: one present (`g.frames`) holds two
+  of the title's frames (caught on the Deck: 16,438 draws in one present, ~8,000 a frame).
+- The HUD logic counted frames by presents only, so the second frame's draws came after the first frame's composite
+  with `s_hud_after` still set. Its G-buffer and post passes are display-sized (1280x720 targets), so they were pinned
+  as the HUD: each pass squeezed again the pass before it (the frame caught at 16:10: 0.9^4 of the height, centred),
+  and the second frame's composite showed that picture. Its 3D vertex programs (world matrix in c[256..259], then
+  view-projection in c[260..263]) also went through the UI-quad check as "UI quads" (`[engine] aspect: vertex program
+  f8ca6f6e65e1c9aa ... 8e3a9796b3a5dbcb is a UI quad`): the same five programs in #47's v0.6.0 log, where 56 of 74
+  seconds pin 3D meshes after the composite. The decompiles are also that frame's hitch.
+- More often at a high frame rate (more frames, more chances for the drain to run into the next one); upstream v0.6.3
+  has the same logic (frames by presents); the Deck branch's short tail is refused after the composite, so it is not
+  involved.
+
+The rule (`rsx_draw_engine.c` `eng_hud_next_frame`, called from the HUD block; default on, `PS3RECOMP_WIDE_NEXTFRAME=0` =
+frames by presents only, as before): the HUD is drawn into the composite's own target (the display buffer). A
+display-sized draw after the composite into ANOTHER target is the next frame's, so it starts the next slice
+(`s_hud_after = 0`): it and the rest of that frame fill the wide picture, as its draws after the present do. A later
+draw into the composite's target in the same present takes the break back (the next frame cannot draw into the buffer
+still waiting to be shown; that would be this frame's HUD after an off-screen pass, pinned as before). Not seen in
+normal frames: 0 such draws in ~6,000 frames of street and standing play before the change. Menus, the pause menu,
+movies and loading screens (frames without a composite) are not touched and keep their bars; 16:9 does not run it
+(`set_hud` is not installed). `PS3RECOMP_WIDE_LOG=1` prints a `[widenext]` line for each present that held the next
+frame (how many of its draws were still pinned) and a 10 s count. A call of its own: `sink_end_body` and `eng_present`
+keep their PGO profile (same "changed since the profile" list as HEAD with mg6r).
+
+Checked on the Deck (16:10, Deck preset + `PS3RECOMP_ASPECT=16:10`, street route from zone2/gamedata3 and the spot-2
+save, real clock, window recorded with ffmpeg, work/bench/NOTES.md "2026-11-22 aspect flicker"): before, one squeezed
+frame in the installed hd6c's recording (with the five 3D programs taken for UI quads at that moment) and one in the
+new build's with `PS3RECOMP_WIDE_NEXTFRAME=0` (its `[widenext]` line at the same time: 3,133 draws of the second frame
+pinned); after (default), two presents that held two frames in two runs, 0 draws pinned, no squeezed frame, the picture
+wide. Pause menu and loading screen keep their bars; 16:9 unchanged (no wide line in the log, same picture). Merges are
+rare at the Deck's ~30 fps (about one every 1-2 minutes on the street route); neither a delay at the present nor a busy
+loop on the RSX core made them more frequent.

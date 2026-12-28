@@ -300,6 +300,25 @@ int rsx_vp_analyze_constants(const u8* ucode, u32 max_bytes,
     return -1;
 }
 
+/* (pc_draws) the same rows one by one: mask[c >> 6] bit (c & 63). 1 = every read is a literal row (else mask is no use) */
+int rsx_vp_const_mask(const u8* ucode, u32 max_bytes, u64 mask[8])
+{
+    memset(mask, 0, 8u * sizeof(u64));
+    if (!ucode) return 0;
+    for (u32 off = 0; off + 16u <= max_bytes; off += 16u) {
+        const u32 d1 = rd_le(ucode + off + 4), d2 = rd_le(ucode + off + 8), d3 = rd_le(ucode + off + 12);
+        const u32 c = (d1 >> 12) & 511u;
+        const u32 src[3] = { ((d2 >> 23) & 0x1FF) | ((d1 & 0xFF) << 9), (d2 >> 6) & 0x1FFFF, ((d3 >> 21) & 0x7FF) | ((d2 & 0x3F) << 11) };
+        for (int i = 0; i < 3; i++) {
+            if ((src[i] & 3u) != 3u) continue;
+            if ((d3 >> 1) & 1u) return 0;            /* indexed */
+            mask[c >> 6] |= 1ull << (c & 63u);
+        }
+        if (d3 & 1u) return 1;
+    }
+    return 0;                                        /* no end flag */
+}
+
 static int rsx_vp_decompile_impl(
     const u8* ucode, u32 max_bytes, u32 vtex_mask, int compact_inputs,
     u32 input_mask, char* out, u32 out_size);
@@ -731,6 +750,80 @@ static int rsx_vp_decompile_impl(
 
 /* See rsx_vp_decompiler.h. The distances go after the last declared output,
  * so the user varyings keep their locations. */
+/* (m4, PS3_PC_GPUSKIN) the skinning twin of a decompiled vertex program: before the program runs, its position
+ * input and up to two direction inputs are replaced by the skinned values of the draw's vertex, read from two
+ * storage buffers of descriptor set 1 (binding 0: the palette, 3 rows a matrix; binding 1: 4 rows a vertex --
+ * position, stream A, stream B, bones as uint bits: 4 index bytes, 4 weight bytes / 255) by the vertex index.
+ * key (pcr_skin, ps3_pcr.h): bits 0-3 the position's attribute, 4-7 stream A's (15 none), 8-11 stream B's,
+ * bit 12/13 A/B is a normal (cofactor matrix), bit 14 renormalise. 1 = rewritten, -1 = not this form / no room. */
+static int vp_insert(char* t, size_t cap, const char* at, const char* ins)
+{
+    char* p = strstr(t, at);
+    if (!p) return -1;
+    const size_t n = strlen(ins), len = strlen(t);
+    if (len + n + 1 > cap) return -1;
+    memmove(p + n, p, len - (size_t)(p - t) + 1);
+    memcpy(p, ins, n);
+    return 0;
+}
+int rsx_vp_apply_skin(char* hlsl, size_t cap, u32 key)
+{
+    if (!hlsl || !(key & 0x80000000u) || strstr(hlsl, "sk_pal")) return -1;
+    const u32 pa = key & 15u, aa = (key >> 4) & 15u, ab = (key >> 8) & 15u;
+    char v_in[64];
+    const char* vid;
+    if (strstr(hlsl, "uint vertex_id:SV_VertexID;")) vid = "input.vertex_id";
+    else {
+        if (vp_insert(hlsl, cap, "struct VSInput {\n", "") < 0) return -1;
+        char* p = strstr(hlsl, "struct VSInput {\n");
+        p += strlen("struct VSInput {\n");
+        const char* decl = "    uint sk_vid:SV_VertexID;\n";
+        if (vp_insert(hlsl, cap, p, decl) < 0) return -1;   /* inserts at p (p is inside hlsl) */
+        vid = "input.sk_vid";
+    }
+    if (vp_insert(hlsl, cap, "VSOutput main(VSInput input) {\n",
+                  "[[vk::binding(0, 1)]] StructuredBuffer<float4> sk_pal;\n"
+                  "[[vk::binding(1, 1)]] StructuredBuffer<float4> sk_vtx;\n") < 0) return -1;
+    const char* at = strstr(hlsl, "    precise float4 r[32]; precise float4 o[16];\n") ? "    precise float4 r[32]; precise float4 o[16];\n"
+                                                                                       : "    float4 r[32]; float4 o[16];\n";
+    char pro[3072];
+    int n = snprintf(pro, sizeof pro,
+        "    { /* (m4) PS3_PC_GPUSKIN: Edge's skinning */\n"
+        "      uint sk_b = %s * 4u;\n"
+        "      float4 sk_bn = sk_vtx[sk_b + 3u];\n"
+        "      uint sk_bi = asuint(sk_bn.x), sk_bw = asuint(sk_bn.y);\n"
+        "      float4 sk_m0 = (float4)0, sk_m1 = (float4)0, sk_m2 = (float4)0;\n"
+        "      [unroll] for (uint sk_j = 0u; sk_j < 4u; sk_j++) {\n"
+        "        float sk_w = (float)((sk_bw >> (8u * sk_j)) & 255u) * (1.0 / 255.0);\n"
+        "        uint sk_r = ((sk_bi >> (8u * sk_j)) & 255u) * 3u;\n"
+        "        if (sk_w != 0.0) { sk_m0 += sk_w * sk_pal[sk_r]; sk_m1 += sk_w * sk_pal[sk_r + 1u]; sk_m2 += sk_w * sk_pal[sk_r + 2u]; }\n"
+        "      }\n"
+        "      float3 sk_p = sk_vtx[sk_b].xyz;\n"
+        "      v[%u].xyz = float3(dot(sk_m0.xyz, sk_p) + sk_m0.w, dot(sk_m1.xyz, sk_p) + sk_m1.w, dot(sk_m2.xyz, sk_p) + sk_m2.w);\n",
+        vid, pa);
+    for (int s_ = 0; s_ < 2; s_++) {
+        const u32 a = s_ ? ab : aa;
+        if (a > 15u || a == 15u) continue;
+        const int cof = (key >> (12 + s_)) & 1u, rn = (key >> 14) & 1u;
+        n += snprintf(pro + n, sizeof pro - (size_t)n,
+            "      { float3 sk_n = sk_vtx[sk_b + %du].xyz;\n"
+            "        float3 sk_o = %s;\n"
+            "%s"
+            "        v[%u].xyz = sk_o; }\n",
+            1 + s_,
+            cof ? "float3(dot(cross(sk_m1.xyz, sk_m2.xyz), sk_n), dot(cross(sk_m2.xyz, sk_m0.xyz), sk_n), dot(cross(sk_m0.xyz, sk_m1.xyz), sk_n))"
+                : "float3(dot(sk_m0.xyz, sk_n), dot(sk_m1.xyz, sk_n), dot(sk_m2.xyz, sk_n))",
+            rn ? "        sk_o *= rsqrt(max(dot(sk_o, sk_o), 1e-30));\n" : "",
+            a);
+        if (n >= (int)sizeof pro - 1) return -1;
+    }
+    n += snprintf(pro + n, sizeof pro - (size_t)n, "    }\n");
+    if (n >= (int)sizeof pro - 1) return -1;
+    (void)v_in;
+    if (vp_insert(hlsl, cap, at, pro) < 0) return -1;
+    return 1;
+}
+
 int rsx_vp_apply_user_clip(char* hlsl, size_t cap, u32 ops)
 {
     if (!ops) return 0;

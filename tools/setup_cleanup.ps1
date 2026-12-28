@@ -3,12 +3,12 @@
 # Deletes: tools-cache\ (the port's tools: tools-cache\slim, and any build tools of v0.5.x), deps\, work\venv\,
 #          work\port\ (the translated sources and the object files) except the finished game, the build logs,
 #          build\, and what a download or unpack left behind
-# Keeps:   work\port\build\Infamous2Recomp.exe + SDL2.dll (the engine) + Infamous2Game.dll (the game module) (+ their
+# Keeps:   work\port\build\Infamous2Recomp.exe + SDL3.dll (the engine; SDL2.dll too, an older engine's) + Infamous2Game.dll (the game module) (+ their
 #          .pdb, for crash reports), work\EBOOT.elf (the game reads it), work\icon, game\ (your game's files, firmware
 #          files, saves), eboot\, the desktop shortcut, and "Optimise for this PC"'s profile (work\pgo-setup\
 #          setup-*.profdata, ~30 MB): an update compiles with it instead of training again while it still fits
 # Both ways delete what a training left behind: work\port\build-train, the runs' save copies and counters.
-# A later update then downloads the port's tools again (about 48 MB) and translates the game again. Never runs in
+# A later update then downloads the port's tools again (about 110 MB) and translates the game again. Never runs in
 # the development folder (it has PLAN.md) unless -Force. Prints "freed: <GB>" for Setup.
 #   tools\setup_cleanup.ps1 -KeepBuildCache   (what Setup does after a build, unless told otherwise)
 # keeps the port's tools and the build files for the next update instead: tools-cache\slim (about 220 MB) and
@@ -56,11 +56,21 @@ foreach ($r in Get-ChildItem -LiteralPath (Join-Path $root "work\pgo-setup\runs"
 foreach ($d in "tools-cache\slim\dl", "tools-cache\downloads", "work\sony-unpack", "game\disc.unpack", "game\pkg.unpack", "work\port-keep") {
     Remove-Tree (Join-Path $root $d)
 }
-if (-not $env:PORT_SONY_DOWNLOADS) { Remove-Tree (Join-Path $root "work\sony-downloads") }
+# Sony's files Setup downloaded (tools\sony_files.py lists them in .downloaded-by-setup); a file a player put there stays
+if (-not $env:PORT_SONY_DOWNLOADS) {
+    $sd = Join-Path $root "work\sony-downloads"; $sm = Join-Path $sd ".downloaded-by-setup"
+    if (Test-Path -LiteralPath $sm) {
+        foreach ($n in @(Get-Content -LiteralPath $sm | Where-Object { $_.Trim() } | ForEach-Object { Split-Path -Leaf $_.Trim() }) + ".downloaded-by-setup") {
+            foreach ($f in $n, "$n.part") { Remove-Item -LiteralPath (Join-Path $sd $f) -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    if ((Test-Path -LiteralPath $sd) -and -not @(Get-ChildItem -LiteralPath $sd -Force).Count) { Remove-Item -LiteralPath $sd -Force -ErrorAction SilentlyContinue }
+}
 foreach ($l in Get-ChildItem -LiteralPath (Join-Path $root "work\logs") -Filter "compile*.log" -ErrorAction SilentlyContinue) {
     try { Remove-Item -LiteralPath $l.FullName -Force -ErrorAction Stop } catch { "  could not delete $($l.Name)" }
 }
-$game = @("Infamous2Recomp.exe", "SDL2.dll", "Infamous2Game.dll", "Infamous2Recomp.pdb", "Infamous2Game.pdb")
+$game = @("Infamous2Recomp.exe", "SDL3.dll", "SDL2.dll", "Infamous2Game.dll", "Infamous2Recomp.pdb", "Infamous2Game.pdb", "Infamous2Game_v2.dll", "Infamous2Game_v2.pdb",
+          "nvngx_dlss.dll", "nvngx_dlss_LICENSE.txt", "amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_LICENSE.md")   # DLSS / FSR beside the exe
 if ($KeepBuildCache) {
     "  cleaning up: logs and leftovers; the port's tools and the build files stay for quick updates"
     $kept = 0L

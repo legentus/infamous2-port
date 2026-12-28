@@ -1,7 +1,8 @@
 # Setup.exe, built on GitHub's own Windows machine exactly as on a PC: this runs tools\setup_exe\build.cmd
 # (the C# compiler that ships with Windows, the same flags, the same Setup.exe). No caches, no other inputs.
 # A change to Setup's files, a pull request, or "Run workflow": the exe is the run's artifact "Setup.exe"
-# (Actions > the run > Artifacts). Setup.exe is not code-signed, and nothing is attached to a release here.
+# (Actions > the run > Artifacts). It is not code-signed, and nothing is attached to a release here: the Setup.exe of a
+# release is built and signed by programs.yml.
 name: Setup.exe
 
 on:
@@ -49,11 +50,13 @@ jobs:
           $exe = Get-Item -LiteralPath Setup.exe
           $vi = $exe.VersionInfo
           $version = $vi.ProductVersion
-          if ($version -notmatch '^\d+\.\d+\.\d+$') {
-            "::error::Setup.exe's product version is '$version': set AssemblyInformationalVersion at the top of tools/setup_exe/SetupWizard.cs"
+          # "0.6.4" or "0.6.4 refresh 14" (a release refreshed in place keeps its tag)
+          if ($version -notmatch '^(\d+\.\d+\.\d+)( refresh \d+)?$') {
+            "::error::Setup.exe's product version is '$version': set AssemblyInformationalVersion at the top of tools/setup_exe/SetupWizard.cs (X.Y.Z or 'X.Y.Z refresh N')"
             exit 1
           }
-          if ($env:TAG -and $env:TAG.TrimStart('v') -ne $version) {
+          $base = $Matches[1]
+          if ($env:TAG -and $env:TAG.TrimStart('v') -ne $base) {
             "::warning::Setup.exe says version $version, the release is $($env:TAG): set the version at the top of tools/setup_exe/SetupWizard.cs and in setup.manifest"
           }
           $sha = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLower()

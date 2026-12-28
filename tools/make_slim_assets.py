@@ -1,6 +1,8 @@
 """The slim Setup's release-asset candidates (slim split, stage 4): what a player downloads from us
-instead of 1.4 GB of build tools. Nothing here is game-derived: the engine exe has no lifted code
-(that is the game module, built on the player's PC), the toolchain and Python are upstream files.
+instead of 1.4 GB of build tools. No game code or data: the engine exe has no lifted code (that is the
+game module, built on the player's PC), the toolchain and Python are upstream files. The one game-related
+file is --module-profile (2026-12-07): the release's module PGO counts (names, control-flow hashes and
+execution counts only; tools/module_profile.py export checks it), so players' Setup never trains.
 
     python -I tools/make_slim_assets.py --engine-dir <engine build dir> --module <a built game module>
         [--llvm "C:\\Program Files\\LLVM"] --python-zip <python-X.Y.Z-embed-amd64.zip> --out <dir>
@@ -8,7 +10,10 @@ instead of 1.4 GB of build tools. Nothing here is game-derived: the engine exe h
         [--wheel <pycryptodome-X-cp39-abi3-win_amd64.whl>] [--release v0.6.0]
 
 Writes into --out:
-  Infamous2-engine-win-x64.zip     Infamous2Recomp.exe + SDL2.dll (the prebuilt engine)
+  Infamous2-engine-win-x64.zip     Infamous2Recomp.exe + SDL3.dll + nvngx_dlss.dll (the prebuilt engine; DLSS)
+                                   + Infamous2Game.proftext (--module-profile: Setup compiles the module with it)
+  Infamous2Game-module-profile.proftext.gz   (--module-profile) the same profile for Linux, an asset of its own
+                                   (tools/setup.sh; the manifest's "module_profile" key, not in "assets")
   llvm-<ver>-slim-win-x64.tar.xz   official LLVM: bin/clang.exe, bin/lld.exe, bin/llvm-profdata.exe,
                                    lib/clang/<maj>/include (the x86 headers), lib/clang/<maj>/lib/
                                    windows/clang_rt.profile-x86_64.lib (PGO), LICENSE.TXT. Unpacked by the
@@ -27,6 +32,7 @@ the module itself is never an asset).
 """
 import argparse
 import ctypes
+import gzip
 import hashlib
 import json
 import lzma
@@ -42,12 +48,20 @@ import time
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ENGINE_FILES = ("Infamous2Recomp.exe", "SDL2.dll")
+ENGINE_FILES = ("Infamous2Recomp.exe", "SDL3.dll")   # (SDL2.dll until 2026-12-05)
+# NVIDIA's DLSS: NGX loads it from the exe's folder; without it DLSS and DLAA fall back to FSR 1. An engine built with
+# the DLSS SDK (deps/dlss) has it beside the exe; rebuild_win.py copies whatever of these the engine zip holds.
+ENGINE_OPTIONAL = ("nvngx_dlss.dll", "amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll")   # DLSS; AMD FSR 3.1 / 4
 # clang's own headers a Windows x86-64 module build reads; the rest (other CPUs, GPUs, sanitizers,
 # module maps) is left out
 HDR_SKIP = ("__clang_cuda", "__clang_hip", "__clang_spirv", "altivec", "amdgpu", "andes", "arm",
             "hexagon", "htm", "hvx", "larch", "lasx", "lsx", "module.modulemap", "msa", "nvptx", "opencl",
             "ptrauth", "riscv", "s390", "sifive", "spirv", "vecintrin", "velintrin", "wasm")
+
+
+MODULE_PROFILE = "Infamous2Game.proftext"   # (tools/module_profile.py; setup_build.ps1 looks for it beside the engine)
+LAUNCHER = "launcher/inFAMOUS 2.exe"   # (tools/launcher.ps1 puts it into the port's folder; its SDL3.dll is the engine's)
+MODULE_PROFILE_LINUX = "Infamous2Game-module-profile.proftext.gz"   # the same, an asset of its own for tools/setup.sh
 
 
 def sha256(p):
@@ -140,6 +154,11 @@ def main():
     ap.add_argument("--seven-zip", default=r"C:\Program Files\7-Zip\7z.exe")
     ap.add_argument("--wheel", help="pycryptodome's cp39-abi3 win_amd64 wheel from PyPI (optional)")
     ap.add_argument("--release", help="the GitHub release tag the assets are attached to, e.g. v0.6.0")
+    ap.add_argument("--module-profile", help="the release's module profile in text form (tools/module_profile.py export; "
+                    "tools/pgo_release.ps1 writes <Out>-mod.proftext): into the engine zip as Infamous2Game.proftext")
+    ap.add_argument("--no-launcher", action="store_true", help="a test without it")
+    ap.add_argument("--launcher", help="inFAMOUS 2.exe (tools/installer/build.cmd): into the engine zip as launcher/inFAMOUS 2.exe, "
+                    "for installs that were not made from the full zip (tools/launcher.ps1)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     assets = []
@@ -147,12 +166,44 @@ def main():
     # ---- the engine
     check_engine_imports(a.engine_dir)
     eng = os.path.join(a.out, "Infamous2-engine-win-x64.zip")
+    files = list(ENGINE_FILES) + [n for n in ENGINE_OPTIONAL if os.path.isfile(os.path.join(a.engine_dir, n))]
+    if "nvngx_dlss.dll" not in files:
+        print("make_slim_assets: WARNING: no nvngx_dlss.dll beside the engine: players get no DLSS / DLAA (FSR 1 instead)")
+    else:   # NVIDIA's DLSS SDK license 2c: the DLL goes out under terms at least as protective as NVIDIA's own
+        lic = os.path.join(ROOT, "deps", "dlss", "LICENSE.txt")
+        if not os.path.isfile(lic):
+            raise SystemExit("make_slim_assets: nvngx_dlss.dll without deps/dlss/LICENSE.txt: its license must ship with it")
+        shutil.copy2(lic, os.path.join(a.engine_dir, "nvngx_dlss_LICENSE.txt"))
+        files.append("nvngx_dlss_LICENSE.txt")
+    if "amd_fidelityfx_upscaler_vk.dll" in files:   # AMD's FidelityFX license: its notice goes with the binaries
+        lic = os.path.join(ROOT, "deps", "fidelityfx-sdk-2.4.0", "docs", "license.md")
+        if not os.path.isfile(lic):
+            raise SystemExit("make_slim_assets: AMD's FSR DLLs without deps/fidelityfx-sdk-2.4.0/docs/license.md: its license must ship with them")
+        shutil.copy2(lic, os.path.join(a.engine_dir, "amd_fidelityfx_LICENSE.md"))
+        files.append("amd_fidelityfx_LICENSE.md")
+    else:
+        print("make_slim_assets: WARNING: no AMD FSR 3.1 DLLs beside the engine: FSR is the built-in FSR 2.2")
+    paths = {n: os.path.join(a.engine_dir, n) for n in files}
+    if a.module_profile:   # (2026-12-07) the release's module PGO counts: Setup's module compile uses them
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from module_profile import validate
+        nf, _ = validate(a.module_profile)
+        paths[MODULE_PROFILE] = a.module_profile
+        files.append(MODULE_PROFILE)
+        print(f"make_slim_assets: module profile {a.module_profile}: {nf} functions")
+    else:
+        print("make_slim_assets: WARNING: no --module-profile: players' Setup compiles the game module without PGO")
+    if a.launcher:
+        paths[LAUNCHER] = a.launcher
+        files.append(LAUNCHER)
+    elif not a.no_launcher:
+        sys.exit("make_slim_assets: --launcher <inFAMOUS 2.exe> is missing: installs made by an older Setup.exe would not get it (--no-launcher: a test)")
     with zipfile.ZipFile(eng, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for n in ENGINE_FILES:
-            z.write(os.path.join(a.engine_dir, n), n)
+        for n in files:
+            z.write(paths[n], n)
     assets.append({"role": "engine", "name": os.path.basename(eng), "unpack": "zip", "into": "tools-cache\\slim\\engine",
-                   "contents": list(ENGINE_FILES),
-                   "files_sha256": {n: sha256(os.path.join(a.engine_dir, n)) for n in ENGINE_FILES}})
+                   "contents": files,
+                   "files_sha256": {n: sha256(paths[n]) for n in files}})
 
     # ---- the toolchain
     clang = os.path.join(a.llvm, "bin", "clang.exe")
@@ -234,6 +285,21 @@ def main():
         x["size"] = os.path.getsize(f)
         x["sha256"] = sha256(f)
 
+    # ---- the module profile for Linux (2026-12-07): the same text, gzipped, a release asset of its own (Linux compiles
+    # its own engine, so it never downloads the engine zip). tools/setup.sh downloads it (SHA-256 checked) and
+    # tools/module_profile.py prepare --abi itanium gives it Linux's function names. A key of its own, not in
+    # "assets": Windows' Setup takes the copy inside the engine zip.
+    mprof = None
+    if a.module_profile:
+        gz = os.path.join(a.out, MODULE_PROFILE_LINUX)
+        with open(a.module_profile, "rb") as src, open(gz, "wb") as raw, \
+                gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=9, mtime=0) as z:
+            shutil.copyfileobj(src, z)
+        mprof = {"name": MODULE_PROFILE_LINUX, "size": os.path.getsize(gz), "sha256": sha256(gz),
+                 "use": "tools/setup.sh: tools/module_profile.py prepare --abi itanium, then the module's -fprofile-use"}
+        if a.release:
+            mprof["release"] = a.release
+
     mi = module_interface(a.module)
     man = {
         "format": 1,
@@ -250,9 +316,11 @@ def main():
         "total_download_bytes": sum(x["size"] for x in assets),
         "assets": assets,
     }
+    if mprof:
+        man["module_profile"] = mprof
     with open(os.path.join(a.out, "slim-manifest.json"), "w", encoding="utf-8") as f:
         json.dump(man, f, indent=1)
-    for x in assets:
+    for x in assets + ([mprof] if mprof else []):
         print("%-36s %10d  %s" % (x["name"], x["size"], x["sha256"]))
     print("total %.1f MB; module abi %d layout %s; engine kit %s" % (man["total_download_bytes"] / 1048576, mi["abi"],
                                                                   mi["layout"], man["engine_kit"]))
